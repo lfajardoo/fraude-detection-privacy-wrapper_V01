@@ -65,7 +65,13 @@ CAPA_RR = "baseline_rr"
 
 def _binary(epsilon: float, rng):
     """`Binary` de diffprivlib (parámetros solo por nombre). `rng`: int o RandomState."""
-    from diffprivlib.mechanisms import Binary
+    try:
+        from diffprivlib.mechanisms import Binary
+    except ImportError as exc:
+        raise ImportError(
+            "El baseline requiere diffprivlib (y scikit-learn<1.9). "
+            "Instala con: pip install -r requirements-dev.txt"
+        ) from exc
 
     return Binary(epsilon=epsilon, value0="0", value1="1", random_state=rng)
 

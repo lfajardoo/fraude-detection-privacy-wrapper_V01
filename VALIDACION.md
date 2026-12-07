@@ -16,10 +16,20 @@ tres niveles; los dos primeros no dependen del modelo ni de la API.
 | 2 | Predicción analítica: escalas `b`, garantía por consulta, composición, atenuación y coste del atacante; contraste con Monte Carlo sobre la capa real | `privacy-api/validacion/analitica.py`, `tests/test_nivel2_analitica.py` | segundos |
 | 3 | Auditoría empírica de distinguibilidad: cota inferior ε_LB con Clopper-Pearson, más tres controles | `privacy-api/validacion/distinguibilidad.py` | ~5 s (T=2000) |
 
-Las capas bajo prueba **no se modifican**: el control del ruido (semilla, observar el ruido
-antes del segundo recorte, inyectar escala b/2) se hace desde fuera con context managers de
-`validacion/mecanismo.py` que sustituyen temporalmente `np.random.laplace` / `_noise` y siempre
-restauran el original.
+Las capas bajo prueba **pueden modificarse** cuando el desarrollo lo requiera (p. ej. nuevos
+modelos, selectores o correcciones de contrato de privacidad). La decisión operativa de cuánto
+ruido aplicar vive, como siempre, **dentro** del wrapper (el governor/selector elige `ε`;
+`privacy_layer.py` e `input_privacy_layer.py` lo aplican). Dos reglas al modificar una capa:
+
+1. La **instrumentación de la validación** —no el ε de producción— se sigue haciendo **desde
+   fuera** de las capas, con los context managers de `validacion/mecanismo.py`. Esa
+   instrumentación (fijar semilla, observar el ruido antes del segundo recorte, inyectar una
+   escala errónea b/2 para comprobar potencia) sustituye temporalmente `np.random.laplace` /
+   `capa._noise` y siempre restaura el original. No se reemplazan esos puntos de enganche por
+   lógica equivalente dentro de la capa: si para instrumentar el test se modificara la capa, se
+   dejaría de validar la capa real de producción.
+2. Tras cualquier cambio en una capa hay que **re-ejecutar los tres niveles** y regenerar los
+   CSV afectados antes de reportar resultados.
 
 ### Definiciones usadas
 
@@ -34,6 +44,20 @@ restauran el original.
     (`n_salidas=2`); la cota `ε_entrada` no se ve afectada (post-procesamiento).
 - **Composición básica** de k consultas: `k·ε`. El wrapper **no acumula presupuesto** hoy.
 
+**ε por rol (`mode=governed`).** ε_in y ε_out dependen SOLO del rol de la petición (información
+pública), nunca de la transacción, sus features ni la predicción: los fijan `select_epsilon_in` /
+`select_epsilon_out` desde `config.ROL_EPSILON_IN` / `ROL_EPSILON_OUT`. El rol **no está
+autenticado** (simplificación de laboratorio). Valores provisionales, con `N_SALIDAS = 2`:
+
+| rol | ε_in | ε_out | garantía `"registro"` = min(ε_in, 2·ε_out) | garantía `"una_feature"` = min(ε_in/15, 2·ε_out) |
+|---|---|---|---|---|
+| analista | 1.0 | 0.5 | 1.0 | 0.067 |
+| supervisor | 4.0 | 2.0 | 4.0 | 0.267 |
+
+En `raw`/`legacy` el rol no interviene: ε_in = `EPSILON_IN_BASELINE` = 1.0 (el override
+`epsilon_in` es solo de laboratorio y en `governed` se ignora). `config.validate_role_epsilons()`
+avisa si algún rol tiene ε_in > `N_SALIDAS`·ε_out (ese ε_in no tendría efecto sobre la cota).
+
 ## Cómo correrlo
 
 Desde `privacy-api/`:
@@ -47,17 +71,19 @@ python -m validacion.run_validacion --nivel todos --T 2000 --alpha 0.01 --seed 1
 ```
 
 - `--nivel {2,3,todos}`, `--feature` acepta cualquier clave de `FEATURE_BOUNDS`,
-  `--eps-in 1,15,45` y `--eps-out 0.5,1,2` cambian el barrido.
+  `--eps-in 1,15,45` y `--eps-out 0.5,1,2` cambian el barrido (escalas del Nivel 2 y Nivel 3; la
+  tabla de garantías no lo usa: toma los ε por rol de `config`).
 - Una ruta `--out` relativa se interpreta respecto a la **raíz del repositorio**
   (salida por defecto: `results/validacion/`).
 - `--baseline` añade el baseline externo (ver [Baseline externo](#baseline-externo-respuesta-aleatorizada));
   `--eps-rr 0.5,1,2,3` cambia su barrido. Requiere `diffprivlib` (`requirements-dev.txt`).
-- Salidas: `nivel2_analitica.{json,csv}`, `nivel2_garantias.csv`, `nivel3_distinguibilidad.{json,csv}`
+- Salidas: `nivel2_analitica.{json,csv}`, `nivel2_garantias.csv` (una fila por rol, `n_sal = 2`),
+  `nivel3_distinguibilidad.{json,csv}`
   y, con `--baseline`, `baseline_rr.{json,csv}` y `baseline_comparacion.csv`.
 - Código de salida `1` si hay `VIOLACIÓN` o un control falla (hallazgo, no se ajusta el test).
 - Opcional extremo a extremo (el **modelo entra en la cadena**; el servidor no está sembrado, así
   que no es reproducible): levantar modelo + API y añadir `--e2e-url http://localhost:8001`
-  (`mode=legacy`, `noise_repetitions=1`, evento `is_fraud == 1`, ambos sentidos con α/2 cada uno).
+  (`mode=legacy`, una sola muestra de ruido por request —el campo `noise_repetitions` se eliminó el 2026-12-05—, evento `is_fraud == 1`, ambos sentidos con α/2 cada uno).
   Por post-procesamiento ε_LB no puede superar `min(ε_in/n, ε_out)`.
 
 ## Nivel 3: método
@@ -213,15 +239,32 @@ wrapper el XPASS estricto avisará de que hay que quitar la marca.
 - Documentado (no es fallo): valores fuera de rango o `±inf` se recortan antes del ruido; si faltan
   features, `n` baja y cada feature presente recibe más ε (la suma sigue siendo ε_in).
 
+## Hecho
+
+- **2026-12-06 — `nivel2_garantias.csv` regenerado.** Antes se producía con `n_sal = 1`, barriendo
+  `BARRIDO_EPS_IN × BARRIDO_EPS_OUT` y contra las políticas P1–P3 (ya eliminadas). Ahora tiene una
+  fila por rol, con los ε de `config` y `n_sal = 2`
+  (`garantia_por_consulta(..., n_salidas=config.N_SALIDAS)`): analista (ε_in 1.0, ε_out 0.5) →
+  garantía 1.0; supervisor (ε_in 4.0, ε_out 2.0) → garantía 4.0 (con `n_sal = 1` habrían salido
+  0.5 y 2.0). `ejecutar_nivel2` aborta con `ValueError` si `N_SALIDAS < 2` y
+  `garantia_por_consulta` rechaza `n_salidas < 1`. `nivel2_analitica.json` registra `n_salidas`.
+- **2026-12-06 — el rol también fija ε_in** en `mode=governed` (`select_epsilon_in`,
+  `ROL_EPSILON_IN`); `raw`/`legacy` conservan la línea base `EPSILON_IN_BASELINE = 1.0`.
+- **2026-12-06 — política P4 eliminada y cruce de ε corregido.** Ya no existe la política P4: el
+  governor de políticas P1–P4 fue reemplazado por los selectores por rol (`output_epsilon_selector`),
+  así que "que la política P4 rechace en vez de devolver el valor crudo" dejó de ser un pendiente.
+  Y el cruce de ε en `privacy_layer.apply_dp_to_response` (donde `epsilon_prob` tomaba el ε de
+  *entrada* en lugar del de *salida*) ya está corregido: el output shield usa solo ε_out para
+  `fraud_probability` y `confidence_score`.
+
 ## Trabajo pendiente (fuera de alcance, no implementado)
 
+- Autenticar el rol: hoy lo declara el cliente en el body (`rol`), así que la garantía de la tabla
+  por rol vale para el rol *aplicado* y un cliente puede declarar el de menor protección.
 - Sustituir `np.random.laplace` por un mecanismo seguro frente a punto flotante (OpenDP,
   diffprivlib) o aplicar la mitigación de Mironov.
 - Endurecer el endpoint: `EVALUATION_MODE = False`, quitar `ground_truth` y `perturbation_detail`,
-  ignorar overrides de ε y `mode=raw` fuera del laboratorio, que la política P4 rechace en vez de
-  devolver el valor crudo, y revisar `epsilon_prob = decision.epsilon if decision.epsilon_in is None else decision.epsilon_in`
-  en `privacy_layer.apply_dp_to_response` (en modo `governed` el ε de *entrada* de la política se
-  aplica al ruido de la probabilidad de *salida*).
+  ignorar overrides de ε y `mode=raw` fuera del laboratorio.
 - Acumulador de presupuesto por cliente / rate limit (hoy `budget_allowed` no acumula).
 
 ## Caso de estudio: ataque de inversión

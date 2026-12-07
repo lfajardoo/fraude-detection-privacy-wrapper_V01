@@ -16,10 +16,12 @@ from client import model_client
 from privacy_layer import dp_layer
 from input_privacy_layer import InputPrivacyLayer, FEATURE_BOUNDS
 from governor import GovernanceDecision, governor
-from privacy_governor_simple import gobernar_politica
+from output_epsilon_selector import select_epsilon_in, select_epsilon_out
 from evaluator import batch_evaluator
-from metrics import noise_summary
-from config import PRIVACY_API_HOST, PRIVACY_API_PORT, LOG_LEVEL, EVALUATION_MAX_TRANSACTIONS, EVALUATION_THRESHOLD, EVALUATION_MODE
+from config import (
+    PRIVACY_API_HOST, PRIVACY_API_PORT, LOG_LEVEL, EVALUATION_MAX_TRANSACTIONS,
+    EVALUATION_THRESHOLD, EVALUATION_MODE, ROL_DEFAULT, N_SALIDAS, EPSILON_IN_BASELINE,
+)
 
 # Configurar logging
 logging.basicConfig(level=LOG_LEVEL)
@@ -54,9 +56,11 @@ class Transaction(BaseModel):
     V13: float
     V14: float
     Amount: float = Field(..., description="Monto de la transacción")
-    noise_repetitions: int = Field(1, ge=1, le=20, description="Cantidad de veces que se aplica ruido DP (una respuesta por repetición)")
-    epsilon_in: Optional[float] = Field(None, ge=0.0, description="LAB ONLY: override del epsilon_in del input shield para barridos.")
-    epsilon_out: Optional[float] = Field(None, ge=0.0, description="LAB ONLY: override del epsilon del output shield (ruido sobre fraud_probability) para barridos.")
+    epsilon_in: Optional[float] = Field(None, ge=0.0, description="LAB ONLY: override del epsilon_in del input shield para barridos. En mode=governed se IGNORA (el rol decide).")
+    epsilon_out: Optional[float] = Field(None, ge=0.0, description="LAB ONLY: override del epsilon del output shield para barridos. En mode=governed se IGNORA (el selector decide).")
+    # LAB ONLY: el rol no está autenticado. Es una simplificación de laboratorio.
+    # Sólo info pública: nunca aceptar p/conf/features para calcular ε_in ni ε_out.
+    rol: Optional[str] = Field(None, description="Rol del cliente para los selectores de ε_in y ε_out (mode=governed). Si falta, se usa ROL_DEFAULT.")
 
     class Config:
         json_schema_extra = {
@@ -156,144 +160,121 @@ def predict_with_dp(
     mechanism: Optional[str] = None,
 ):
     """
-    Predicción con privacidad diferencial aplicada N veces (noise_repetitions).
+    Predicción con privacidad diferencial: una sola respuesta por request.
 
     FLUJO:
-    1. Llamar al modelo UNA sola vez (determinista)
-    2. Por cada repetición: governor decide → privacy_layer aplica ruido
-    3. Retornar respuesta estructurada por capa conceptual
-
-    El governor se invoca una vez por repetición para que, cuando se integre
-    el noise_selector, pueda devolver parámetros distintos en cada iteración.
+    1. El rol (info pública, sin autenticar: LAB ONLY) se valida en todos los modos
+       (inválido → 422) y fija ε_in y ε_out en mode=governed. Ninguno de los dos
+       selectores ve la transacción, sus features ni la predicción.
+       En raw/legacy ε_in = EPSILON_IN_BASELINE (o el override LAB ONLY epsilon_in).
+    2. Input shield: ruido sobre las features con ε_in, sorteado UNA vez por request
+       (con compare_modes se aplica una vez, con el ε_in del modo pedido)
+    3. Llamar al modelo UNA sola vez (determinista) con las features perturbadas
+    4. privacy_layer aplica ruido de salida con ε_out UNA vez por modo solicitado
+    5. Retornar respuesta estructurada por capa conceptual; privacy_accounting
+       reporta ε_in, ε_out y epsilon_teorico_consulta = min(ε_in, N_SALIDAS·ε_out)
+       (en raw solo ε_in, porque no hay output shield)
     """
     try:
-        # Excluir noise_repetitions antes de enviar al modelo-python
-        transaction_dict = transaction.model_dump(exclude={"noise_repetitions", "epsilon_in", "epsilon_out"})
-        repetitions = transaction.noise_repetitions
+        transaction_dict = transaction.model_dump(exclude={"epsilon_in", "epsilon_out", "rol"})
         selected_mode = mode.lower()
         if selected_mode not in {"raw", "legacy", "governed"}:
             raise ValueError("mode debe ser raw, legacy o governed")
 
+        # El rol decide ε_in y ε_out (en governed). Se valida en TODOS los modos y antes
+        # de tocar el modelo; rol inválido → 422. Ambos selectores reciben el mismo rol.
+        rol_selected = transaction.rol if transaction.rol is not None else ROL_DEFAULT
+        try:
+            epsilon_in_selected = select_epsilon_in(rol=rol_selected)
+            epsilon_out_selected = select_epsilon_out(rol=rol_selected)
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc))
+
+        # ε_in del input shield según el modo:
+        #  - governed: lo fija el rol. transaction.epsilon_in se IGNORA (igual que
+        #    transaction.epsilon_out) para preservar la independencia dato → ε.
+        #  - raw/legacy: línea base EPSILON_IN_BASELINE; el override LAB ONLY
+        #    transaction.epsilon_in se respeta para barridos. El rol no interviene.
+        if selected_mode == "governed":
+            epsilon_in_input = epsilon_in_selected
+        elif transaction.epsilon_in is not None:
+            epsilon_in_input = transaction.epsilon_in
+        else:
+            epsilon_in_input = EPSILON_IN_BASELINE
+
         # Input DP: el vector de ruido de entrada se sortea UNA vez por request
-        # (aquí, antes del bucle de repeticiones) → noise_resampled_per = "request"
-        input_decision = governor.decide(mechanism=mechanism)
-        epsilon_in_input = (
-            transaction.epsilon_in
-            if transaction.epsilon_in is not None
-            else (getattr(input_decision, "epsilon_in", None) or input_decision.epsilon)
-        )
+        # (antes del modelo) → noise_resampled_per = "request"
         perturbed_dict, input_detail = input_dp_layer.apply_with_detail(transaction_dict, epsilon_in=epsilon_in_input)
         _n_perturbed = len([f for f in FEATURE_BOUNDS if f in transaction_dict])
 
         # 1. modelo-python: predice una sola vez (la predicción es determinista)
         model_prediction = model_client.predict(perturbed_dict)
 
-        samples: list = []
-        mode_comparison_legacy: list = []
-        mode_comparison_governed: list = []
-        noise_pairs_prob: list = []
-        noise_pairs_conf: list = []
-        flip_count: int = 0
+        raw_result = model_prediction.copy()
+        legacy_decision = governor.decide(mechanism=mechanism)
+        if transaction.epsilon_out is not None:
+            legacy_decision.epsilon = transaction.epsilon_out
 
-        # ground_truth y metadatos de política se capturan de la iteración 0
-        ground_truth: Dict[str, Any] = {}
-        first_decision = None
-        first_policy: Dict[str, Any] = {}
-        first_applied_to_fields: list = []
-
-        for i in range(repetitions):
-            raw_result = model_prediction.copy()
-            legacy_decision = governor.decide(mechanism=mechanism)
-            if transaction.epsilon_out is not None:
-                legacy_decision.epsilon = transaction.epsilon_out
-            governed_policy = gobernar_politica(
-                fraud_probability=float(raw_result["fraud_probability"]),
-                confidence_score=float(raw_result["confidence_score"]),
-                iteracion=i,
-            )
-            governed_decision = GovernanceDecision(
-                mechanism=mechanism or governor._MECHANISM,
-                epsilon=governed_policy["epsilon_in"],
-                delta=governor._DELTA,
-                budget_allowed=governed_policy["politica"] != "P4",
-                epsilon_in=governed_policy["epsilon_in"],
-                epsilon_out=governed_policy["epsilon_out"],
-            )
-
-            legacy_result = None
-            governed_result = None
-            if compare_modes or selected_mode == "legacy":
-                legacy_result = dp_layer.apply_dp_to_response(
-                    model_prediction.copy(), decision=legacy_decision
-                )
-            if compare_modes or selected_mode == "governed":
-                governed_result = dp_layer.apply_dp_to_response(
-                    model_prediction.copy(), decision=governed_decision
-                )
-            result_with_dp = {
-                "raw": raw_result,
-                "legacy": legacy_result,
-                "governed": governed_result,
-            }[selected_mode]
-            selected_decision = {
-                "legacy": legacy_decision,
-                "governed": governed_decision,
-            }.get(selected_mode)
-
-            orig_prob = float(model_prediction["fraud_probability"])
-            orig_conf = float(model_prediction["confidence_score"])
-            orig_is_fraud = int(model_prediction["is_fraud"])
-            noisy_prob = float(result_with_dp.get("fraud_probability"))
-            noisy_conf = float(result_with_dp.get("confidence_score"))
-            # Derive is_fraud from the noisy probability (the DP-protected decision)
-            noisy_is_fraud = 1 if noisy_prob > 0.5 else 0
-
-            if i == 0:
-                ground_truth = {
-                    "is_fraud": orig_is_fraud,
-                    "fraud_probability": orig_prob,
-                    "confidence_score": orig_conf,
-                    # laboratory_only: derivado del score VERDADERO, no es metadato de privacidad
-                    "distancia_umbral": governed_policy["distancia_umbral"],
-                }
-                first_decision = selected_decision
-                first_policy = governed_policy
-                first_applied_to_fields = (
-                    []
-                    if selected_mode == "raw" or governed_policy["politica"] == "P4"
-                    else ["fraud_probability", "confidence_score"]
-                )
-
-            if selected_mode != "raw":
-                noise_pairs_prob.append((orig_prob, noisy_prob))
-                noise_pairs_conf.append((orig_conf, noisy_conf))
-                if noisy_is_fraud != orig_is_fraud:
-                    flip_count += 1
-
-            samples.append({
-                "index": i + 1,
-                "is_fraud": noisy_is_fraud,
-                "fraud_probability": noisy_prob,
-                "confidence_score": noisy_conf,
-                "message": result_with_dp.get("message", ""),
-            })
-
-            if compare_modes:
-                mode_comparison_legacy.append({"index": i + 1, **_prediction_values(legacy_result)})
-                mode_comparison_governed.append({"index": i + 1, **_prediction_values(governed_result)})
-
-        # epsilon_out del primer iter (decisión nominal, antes de posible budget exhaustion)
-        epsilon_out_per_sample = (
-            first_decision.epsilon_out
-            if first_decision is not None and first_decision.epsilon_out is not None
-            else 0.0
+        # En governed ε_out lo fija el rol: transaction.epsilon_out se IGNORA.
+        governed_decision = GovernanceDecision(
+            mechanism=mechanism or governor._MECHANISM,
+            epsilon=epsilon_out_selected,
+            delta=governor._DELTA,
+            budget_allowed=True,  # P4 eliminada: siempre se permite consumir
+            epsilon_in=None,      # el input shield ya aplicó su ε_in; privacy_layer no lo lee
+            epsilon_out=epsilon_out_selected,
         )
+
+        legacy_result = None
+        governed_result = None
+        if compare_modes or selected_mode == "legacy":
+            legacy_result = dp_layer.apply_dp_to_response(
+                model_prediction.copy(), decision=legacy_decision
+            )
+        if compare_modes or selected_mode == "governed":
+            governed_result = dp_layer.apply_dp_to_response(
+                model_prediction.copy(), decision=governed_decision
+            )
+        result_with_dp = {
+            "raw": raw_result,
+            "legacy": legacy_result,
+            "governed": governed_result,
+        }[selected_mode]
+        selected_decision = {
+            "legacy": legacy_decision,
+            "governed": governed_decision,
+        }.get(selected_mode)
+
+        orig_prob = float(model_prediction["fraud_probability"])
+        orig_conf = float(model_prediction["confidence_score"])
+        orig_is_fraud = int(model_prediction["is_fraud"])
+        noisy_prob = float(result_with_dp.get("fraud_probability"))
+        noisy_conf = float(result_with_dp.get("confidence_score"))
+        # Derive is_fraud from the noisy probability (the DP-protected decision)
+        noisy_is_fraud = 1 if noisy_prob > 0.5 else 0
+
+        ground_truth: Dict[str, Any] = {
+            "is_fraud": orig_is_fraud,
+            "fraud_probability": orig_prob,
+            "confidence_score": orig_conf,
+        }
+        applied_to_fields = (
+            []
+            if selected_mode == "raw"
+            else ["fraud_probability", "confidence_score"]
+        )
+        # ε efectivo del output shield
+        if selected_decision is None:
+            epsilon_out = 0.0
+        elif selected_decision.epsilon_out is not None:
+            epsilon_out = selected_decision.epsilon_out
+        else:
+            epsilon_out = selected_decision.epsilon
 
         response: Dict[str, Any] = {
             "request_context": {
                 "endpoint_mode": selected_mode,
                 "compare_modes": compare_modes,
-                "noise_repetitions": repetitions,
                 "feature_count": _n_perturbed,
             },
             "ground_truth": ground_truth,
@@ -301,70 +282,50 @@ def predict_with_dp(
                 "mechanism": input_dp_layer.mechanism,
                 "epsilon_in_total": epsilon_in_input,
                 "epsilon_per_feature": epsilon_in_input / _n_perturbed if _n_perturbed > 0 else 0.0,
-                # ruido de entrada sorteado UNA vez por request (antes del loop de repeticiones)
+                # ruido de entrada sorteado UNA vez por request (antes del modelo)
                 "noise_resampled_per": "request",
                 "perturbation_detail": input_detail if EVALUATION_MODE else None,
             },
             "output_shield": {
-                "mechanism": first_decision.mechanism if first_decision is not None else None,
-                "epsilon_out": epsilon_out_per_sample,
-                # ruido de salida sorteado una vez por repetición, dentro del loop
-                "noise_resampled_per": "repetition",
-                "applied_to_fields": first_applied_to_fields,
-                "samples": samples,
+                "mechanism": selected_decision.mechanism if selected_decision is not None else None,
+                "epsilon_out": epsilon_out,
+                "applied_to_fields": applied_to_fields,
+                "sample": {
+                    "is_fraud": noisy_is_fraud,
+                    "fraud_probability": noisy_prob,
+                    "confidence_score": noisy_conf,
+                    "message": result_with_dp.get("message", ""),
+                },
             },
             "privacy_accounting": {
                 "epsilon_in_total": epsilon_in_input,
-                "epsilon_out_per_sample": epsilon_out_per_sample,
-                "noise_repetitions": repetitions,
-                # composición secuencial básica (Dwork & Roth 2014, Theorem 3.14)
-                "epsilon_out_effective_sequential_basic": repetitions * epsilon_out_per_sample,
-                "delta": first_decision.delta if first_decision is not None else 0.0,
-                "budget_allowed": first_decision.budget_allowed if first_decision is not None else True,
-                # distancia_umbral excluida: pertenece a ground_truth, no a accounting
-                "policy": {k: v for k, v in first_policy.items() if k != "distancia_umbral"},
-                "review_required": first_policy.get("politica") == "P4",
+                "epsilon_out": epsilon_out,
+                "delta": selected_decision.delta if selected_decision is not None else 0.0,
+                "rol": rol_selected if selected_mode == "governed" else None,
+                # n_sal = N_SALIDAS en governed/legacy (fraud_probability + confidence_score);
+                # 0 en raw (sin output shield).
+                "n_sal": 0 if selected_mode == "raw" else N_SALIDAS,
+                # Garantía por consulta tras composición básica del output shield:
+                #   min(ε_entrada, n_sal · ε_out)   (post-procesamiento no cambia ε_in)
+                # En raw: solo ε_entrada (no hay output shield).
+                "epsilon_teorico_consulta": (
+                    epsilon_in_input if selected_mode == "raw"
+                    else min(epsilon_in_input, N_SALIDAS * epsilon_out)
+                ),
             },
         }
 
         if compare_modes:
             response["mode_comparison"] = {
-                "legacy": mode_comparison_legacy,
-                "governed": mode_comparison_governed,
+                "legacy": _prediction_values(legacy_result),
+                "governed": _prediction_values(governed_result),
             }
 
-        if noise_pairs_prob:
-            n_reps = len(noise_pairs_prob)
-            prob_sum = noise_summary(noise_pairs_prob)
-            conf_sum = noise_summary(noise_pairs_conf)
-            conf_std = conf_sum["noise_std"]
-            response["output_shield_metrics"] = {
-                "_note": "Caracteriza la dispersion del ruido de SALIDA sobre p'. NO mide privacidad de la entrada.",
-                "fraud_probability": {
-                    "mae_vs_ground_truth": prob_sum["mae"],
-                    "rmse_vs_ground_truth": prob_sum["rmse"],
-                    "rmse_mae_ratio": prob_sum["rmse_mae_ratio"],
-                    "sample_std": prob_sum["noise_std"],
-                    "n_samples": n_reps,
-                },
-                "confidence_score": {
-                    "mae_vs_ground_truth": conf_sum["mae"],
-                    "rmse_vs_ground_truth": conf_sum["rmse"],
-                    "rmse_mae_ratio": conf_sum["rmse_mae_ratio"],
-                    "sample_std": conf_std,
-                    "n_samples": n_reps,
-                    "clipping_suspected": bool(
-                        conf_std is not None and conf_std == 0.0 and conf_sum["mae"] > 0
-                    ),
-                },
-                "flip_rate": flip_count / n_reps,
-                "flip_count": flip_count,
-            }
-        else:
-            response["output_shield_metrics"] = None
-
-        logger.info(f"Predicción completada: {repetitions} repeticion(es) de ruido DP")
+        logger.info("Predicción completada con una respuesta de ruido DP")
         return response
+
+    except HTTPException:
+        raise
 
     except ConnectionError as e:
         logger.error(f"Error de conexión: {e}")
@@ -428,6 +389,7 @@ class EvaluationRequest(BaseModel):
         description="Probability threshold to binarise predictions"
     )
     mechanism: Optional[str] = Field(None, description="Override DP mechanism")
+    rol: Optional[str] = Field(None, description="Rol público del cliente para el selector de ε_out. None → ROL_DEFAULT.")
 
 
 @app.post("/evaluate")
@@ -454,6 +416,7 @@ def evaluate(request: EvaluationRequest):
             mode=request.mode,
             threshold=request.threshold,
             mechanism=request.mechanism,
+            rol=request.rol,
         )
         return report
 
@@ -464,7 +427,12 @@ def evaluate(request: EvaluationRequest):
             detail="Modelo-python no disponible. ¿Está ejecutándose?"
         )
 
-    except (ValueError, RuntimeError) as e:
+    except ValueError as e:
+        # Rol inválido (u otro ValueError del evaluator): 422
+        logger.error(f"Error de validación en evaluación: {e}")
+        raise HTTPException(status_code=422, detail=str(e))
+
+    except RuntimeError as e:
         logger.error(f"Error de evaluación: {e}")
         raise HTTPException(status_code=400, detail=str(e))
 

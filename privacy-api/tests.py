@@ -3,17 +3,20 @@ Tests unitarios para privacy-api
 Valida que privacy_layer y client funcionan correctamente
 """
 
+import inspect
 import unittest
+import warnings
 from unittest.mock import patch, MagicMock
 from requests.exceptions import ConnectionError as RequestsConnectionError
 from privacy_layer import DifferentialPrivacyLayer
 from client import ModelAPIClient
+import config
 from config import EPSILON_FRAUD_PROBABILITY, EPSILON_CONFIDENCE_SCORE
 from governor import (
     GovernanceDecision, governor,
     validate_monotone_schedule, epsilon_from_risk, MONOTONE_EPSILON_SCHEDULE,
 )
-from privacy_governor_simple import gobernar_politica
+from output_epsilon_selector import select_epsilon_in, select_epsilon_out
 from metrics.noise_metrics import mae, rmse, noise_summary
 from metrics.classification_metrics import (
     confusion_matrix_counts, accuracy, fnr, f1,
@@ -30,27 +33,100 @@ except ImportError:
     _HAS_FASTAPI = False
 
 
-class TestSimplePrivacyGovernor(unittest.TestCase):
-    """Pruebas de regresión del árbol hardcodeado del Privacy Governor."""
+class TestOutputEpsilonSelector(unittest.TestCase):
+    """Pruebas de regresión del selector de epsilon_out."""
 
-    def test_selects_all_policies(self):
-        self.assertEqual(gobernar_politica(0.51, 0.9, 0)["politica"], "P1")
-        self.assertEqual(gobernar_politica(0.2, 0.5, 0)["politica"], "P2")
-        self.assertEqual(gobernar_politica(0.2, 0.9, 0)["politica"], "P3")
-        self.assertEqual(gobernar_politica(0.2, 0.9, 3)["politica"], "P4")
+    def test_analista_role_returns_table_value(self):
+        """El rol analista retorna el ε de la tabla (0.5)."""
+        self.assertEqual(select_epsilon_out("analista"), 0.5)
 
-    def test_p4_does_not_perturb_values(self):
-        response = {
-            "is_fraud": 1,
-            "fraud_probability": 0.8,
-            "confidence_score": 0.9,
-        }
-        result = DifferentialPrivacyLayer().apply_dp_to_response(
-            response.copy(),
-            GovernanceDecision("laplace", 0.0, 1e-6, False, 0.0, 0.0),
-        )
-        self.assertEqual(result["fraud_probability"], 0.8)
-        self.assertEqual(result["confidence_score"], 0.9)
+    def test_supervisor_role_returns_table_value(self):
+        """El rol supervisor retorna el ε de la tabla (2.0)."""
+        self.assertEqual(select_epsilon_out("supervisor"), 2.0)
+
+    def test_none_role_uses_default(self):
+        """Sin rol (None) usa ROL_DEFAULT (analista, el más protegido)."""
+        self.assertEqual(select_epsilon_out(None), 0.5)
+        self.assertEqual(select_epsilon_out(), 0.5)
+
+    def test_invalid_role_raises_value_error(self):
+        """Rol inválido levanta ValueError (traducido a HTTP 422)."""
+        with self.assertRaises(ValueError):
+            select_epsilon_out("unknown_role")
+        with self.assertRaises(ValueError):
+            select_epsilon_out("")
+
+    def test_selector_ignores_data_signature(self):
+        """La firma no debe aceptar p/conf/is_fraud ni features (independencia dato→ε)."""
+        import inspect
+        params = set(inspect.signature(select_epsilon_out).parameters)
+        forbidden = {"p", "fraud_probability", "conf", "confidence_score",
+                     "is_fraud", "Amount", "Time", "V1", "V4"}
+        self.assertFalse(forbidden & params, f"Parámetros prohibidos: {forbidden & params}")
+
+
+class TestInputEpsilonSelector(unittest.TestCase):
+    """Pruebas del selector de ε_in por rol (simétrico a select_epsilon_out)."""
+
+    def test_roles_return_table_values(self):
+        self.assertEqual(select_epsilon_in("analista"), 1.0)
+        self.assertEqual(select_epsilon_in("supervisor"), 4.0)
+
+    def test_none_role_uses_default(self):
+        """Sin rol (None) usa ROL_DEFAULT."""
+        esperado = config.ROL_EPSILON_IN[config.ROL_DEFAULT]
+        self.assertEqual(select_epsilon_in(None), esperado)
+        self.assertEqual(select_epsilon_in(), esperado)
+
+    def test_invalid_role_raises_value_error_with_output_selector_format(self):
+        for rol in ("unknown_role", ""):
+            with self.assertRaises(ValueError) as en_in:
+                select_epsilon_in(rol)
+            with self.assertRaises(ValueError) as en_out:
+                select_epsilon_out(rol)
+            self.assertEqual(str(en_in.exception), str(en_out.exception))
+
+    def test_selector_ignores_data_signature(self):
+        """La firma no debe aceptar p/conf/is_fraud ni features (independencia dato→ε)."""
+        params = set(inspect.signature(select_epsilon_in).parameters)
+        forbidden = {"p", "fraud_probability", "conf", "confidence_score",
+                     "is_fraud", "Amount", "Time", "V1", "V4"}
+        self.assertFalse(forbidden & params, f"Parámetros prohibidos: {forbidden & params}")
+        self.assertEqual(params, {"rol"})
+
+
+class TestRoleEpsilonConfig(unittest.TestCase):
+    """validate_role_epsilons: coherencia de las tablas de ε por rol."""
+
+    def test_current_values_do_not_warn(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            config.validate_role_epsilons()
+        self.assertEqual([w for w in caught if issubclass(w.category, UserWarning)], [])
+
+    def test_eps_in_above_n_salidas_times_eps_out_warns(self):
+        """ε_in > N_SALIDAS·ε_out: ε_in no tendría efecto en min(ε_in, N_SALIDAS·ε_out)."""
+        eps_out = 1.0
+        eps_in = config.N_SALIDAS * eps_out + 0.5
+        with patch.dict(config.ROL_EPSILON_IN, {"temporal": eps_in}), \
+             patch.dict(config.ROL_EPSILON_OUT, {"temporal": eps_out}):
+            with self.assertWarns(UserWarning) as ctx:
+                config.validate_role_epsilons()
+        self.assertIn("temporal", str(ctx.warning))
+
+    def test_role_missing_in_one_table_raises(self):
+        with patch.dict(config.ROL_EPSILON_IN, {"solo_in": 1.0}):
+            with self.assertRaises(ValueError):
+                config.validate_role_epsilons()
+        with patch.dict(config.ROL_EPSILON_OUT, {"solo_out": 1.0}):
+            with self.assertRaises(ValueError):
+                config.validate_role_epsilons()
+
+    def test_default_role_must_be_in_tables(self):
+        with patch.object(config, "ROL_DEFAULT", "inexistente"):
+            with self.assertRaises(ValueError):
+                config.validate_role_epsilons()
+
 
 
 class TestPrivacyLayer(unittest.TestCase):
@@ -107,6 +183,51 @@ class TestPrivacyLayer(unittest.TestCase):
         self.assertLessEqual(result["fraud_probability"], 1.0)
         self.assertGreaterEqual(result["confidence_score"], 0.0)
         self.assertLessEqual(result["confidence_score"], 1.0)
+
+    def test_output_shield_uses_epsilon_out_for_both_fields(self):
+        """Regresión del cruce de ε: fraud_probability y confidence_score usan ε_out,
+        NUNCA epsilon_in (que pertenece al input shield)."""
+        captured = {}
+        real_apply = DifferentialPrivacyLayer._apply_dp
+        def spy(self, value, lower_bound, upper_bound, epsilon, delta=1e-6,
+                label="value", mechanism=None):
+            if label in ("fraud_probability", "confidence_score"):
+                captured[label] = epsilon
+            return real_apply(self, value, lower_bound, upper_bound, epsilon,
+                              delta=delta, label=label, mechanism=mechanism)
+        # epsilon_in deliberadamente distinto de epsilon_out para detectar el cruce
+        decision = GovernanceDecision(
+            mechanism="laplace", epsilon=1.0, delta=1e-6, budget_allowed=True,
+            epsilon_in=7.0, epsilon_out=0.5,
+        )
+        with patch.object(DifferentialPrivacyLayer, "_apply_dp", spy):
+            self.dp_laplace.apply_dp_to_response(
+                {"is_fraud": 1, "fraud_probability": 0.8, "confidence_score": 0.9},
+                decision=decision,
+            )
+        self.assertEqual(captured["fraud_probability"], 0.5)   # ε_out, no 7.0
+        self.assertEqual(captured["confidence_score"], 0.5)
+
+    def test_output_shield_falls_back_to_epsilon_when_no_epsilon_out(self):
+        """Sin epsilon_out (p. ej. legacy), ambos campos usan decision.epsilon."""
+        captured = {}
+        real_apply = DifferentialPrivacyLayer._apply_dp
+        def spy(self, value, lower_bound, upper_bound, epsilon, delta=1e-6,
+                label="value", mechanism=None):
+            if label in ("fraud_probability", "confidence_score"):
+                captured[label] = epsilon
+            return real_apply(self, value, lower_bound, upper_bound, epsilon,
+                              delta=delta, label=label, mechanism=mechanism)
+        decision = GovernanceDecision(
+            mechanism="laplace", epsilon=1.0, delta=1e-6, budget_allowed=True,
+        )
+        with patch.object(DifferentialPrivacyLayer, "_apply_dp", spy):
+            self.dp_laplace.apply_dp_to_response(
+                {"is_fraud": 1, "fraud_probability": 0.8, "confidence_score": 0.9},
+                decision=decision,
+            )
+        self.assertEqual(captured["fraud_probability"], 1.0)
+        self.assertEqual(captured["confidence_score"], 1.0)
 
     def test_get_info(self):
         """Test: Obtener información de configuración"""
@@ -283,43 +404,6 @@ class TestNoiseMetrics(unittest.TestCase):
 
 
 # ===========================================================================
-# Tests de flip_rate (clasificación) derivada de N repeticiones
-# ===========================================================================
-
-class TestFlipRate(unittest.TestCase):
-    """Tests para la lógica de flip_rate computada en el loop de /predict."""
-
-    def _count_flips(self, orig_is_fraud, noisy_probs):
-        """Replicar la lógica del loop de app.py."""
-        return sum(
-            1 for p in noisy_probs
-            if (1 if p > 0.5 else 0) != orig_is_fraud
-        )
-
-    def test_no_flips_when_noise_is_minimal(self):
-        noisy = [0.9, 0.85, 0.78, 0.82, 0.91]  # all fraud, orig=1
-        self.assertEqual(self._count_flips(1, noisy), 0)
-
-    def test_all_flips_when_noise_inverts(self):
-        noisy = [0.1, 0.2, 0.3, 0.4]  # all below 0.5, orig=1 → all flip
-        self.assertEqual(self._count_flips(1, noisy), 4)
-
-    def test_partial_flips(self):
-        noisy = [0.8, 0.3, 0.7, 0.2, 0.9]  # 2 below 0.5, orig=1
-        self.assertEqual(self._count_flips(1, noisy), 2)
-
-    def test_flip_rate_formula(self):
-        self.assertAlmostEqual(3 / 10, 0.3)
-
-    def test_no_flip_on_exact_boundary(self):
-        # 0.5 > 0.5 is False → is_fraud=0 == orig=0 → no flip
-        self.assertEqual(self._count_flips(0, [0.5]), 0)
-
-    def test_flip_just_above_boundary(self):
-        self.assertEqual(self._count_flips(0, [0.501]), 1)
-
-
-# ===========================================================================
 # Tests de métricas de clasificación [Powers, 2011; Fawcett, 2006]
 # ===========================================================================
 
@@ -480,7 +564,6 @@ class TestPredictSchema(unittest.TestCase):
         "V4": 1.38, "V5": -0.33, "V6": 0.46, "V7": 0.24,
         "V8": 0.10, "V9": 0.36, "V10": 0.09, "V11": -0.55,
         "V12": -0.62, "V13": -0.99, "V14": -0.31, "Amount": 149.62,
-        "noise_repetitions": 3,
     }
 
     def setUp(self):
@@ -488,13 +571,10 @@ class TestPredictSchema(unittest.TestCase):
         from app import app
         self.client = TestClient(app)
     @patch("app.model_client.predict")
-    def _post_predict(self, mock_predict, noise_repetitions=3, mode="governed",
-                      compare_modes=False):
+    def _post_predict(self, mock_predict, mode="governed", compare_modes=False):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
-        payload = dict(self._PAYLOAD)
-        payload["noise_repetitions"] = noise_repetitions
         url = f"/predict?mode={mode}&compare_modes={str(compare_modes).lower()}"
-        resp = self.client.post(url, json=payload)
+        resp = self.client.post(url, json=dict(self._PAYLOAD))
         self.assertEqual(resp.status_code, 200)
         return resp.json()
 
@@ -503,8 +583,9 @@ class TestPredictSchema(unittest.TestCase):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
         data = self._post_predict()
         for key in ("request_context", "ground_truth", "input_shield",
-                    "output_shield", "privacy_accounting", "output_shield_metrics"):
+                    "output_shield", "privacy_accounting"):
             self.assertIn(key, data, f"Missing top-level key: {key}")
+        self.assertNotIn("output_shield_metrics", data)
 
     @patch("app.model_client.predict")
     def test_mode_comparison_absent_by_default(self, mock_predict):
@@ -519,6 +600,8 @@ class TestPredictSchema(unittest.TestCase):
         self.assertIn("mode_comparison", data)
         self.assertIn("legacy", data["mode_comparison"])
         self.assertIn("governed", data["mode_comparison"])
+        self.assertIsInstance(data["mode_comparison"]["legacy"], dict)
+        self.assertIsInstance(data["mode_comparison"]["governed"], dict)
 
     @patch("app.model_client.predict")
     def test_ground_truth_matches_model_output(self, mock_predict):
@@ -528,85 +611,243 @@ class TestPredictSchema(unittest.TestCase):
         self.assertIn("is_fraud", gt)
         self.assertIn("fraud_probability", gt)
         self.assertIn("confidence_score", gt)
-        self.assertIn("distancia_umbral", gt)
         self.assertEqual(gt["is_fraud"], self._MODEL_RESPONSE["is_fraud"])
         self.assertAlmostEqual(gt["fraud_probability"], self._MODEL_RESPONSE["fraud_probability"])
         self.assertAlmostEqual(gt["confidence_score"], self._MODEL_RESPONSE["confidence_score"])
 
     @patch("app.model_client.predict")
-    def test_ground_truth_is_invariant_across_repetitions(self, mock_predict):
-        """ground_truth deve ser idéntico independientemente de noise_repetitions."""
-        mock_predict.return_value = dict(self._MODEL_RESPONSE)
-        data3 = self._post_predict(noise_repetitions=3)
-        data5 = self._post_predict(noise_repetitions=5)
-        self.assertEqual(data3["ground_truth"]["is_fraud"], data5["ground_truth"]["is_fraud"])
-        self.assertAlmostEqual(
-            data3["ground_truth"]["fraud_probability"],
-            data5["ground_truth"]["fraud_probability"],
-        )
-        self.assertAlmostEqual(
-            data3["ground_truth"]["confidence_score"],
-            data5["ground_truth"]["confidence_score"],
-        )
-        self.assertAlmostEqual(
-            data3["ground_truth"]["distancia_umbral"],
-            data5["ground_truth"]["distancia_umbral"],
-        )
-
-    @patch("app.model_client.predict")
-    def test_output_shield_has_n_samples(self, mock_predict):
-        mock_predict.return_value = dict(self._MODEL_RESPONSE)
-        n = 4
-        data = self._post_predict(noise_repetitions=n)
-        self.assertEqual(len(data["output_shield"]["samples"]), n)
-        for s in data["output_shield"]["samples"]:
-            for k in ("index", "is_fraud", "fraud_probability", "confidence_score", "message"):
-                self.assertIn(k, s)
-
-    @patch("app.model_client.predict")
-    def test_output_shield_noise_resampled_per_repetition(self, mock_predict):
+    def test_output_shield_sample_is_single_object(self, mock_predict):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
         data = self._post_predict()
-        self.assertEqual(data["output_shield"]["noise_resampled_per"], "repetition")
+        self.assertNotIn("samples", data["output_shield"])
+        sample = data["output_shield"]["sample"]
+        self.assertIsInstance(sample, dict)
+        for k in ("is_fraud", "fraud_probability", "confidence_score", "message"):
+            self.assertIn(k, sample)
+        self.assertNotIn("index", sample)
 
     @patch("app.model_client.predict")
     def test_input_shield_noise_resampled_per_request(self, mock_predict):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
         data = self._post_predict()
         self.assertEqual(data["input_shield"]["noise_resampled_per"], "request")
+        self.assertNotIn("noise_resampled_per", data["output_shield"])
 
     @patch("app.model_client.predict")
-    def test_privacy_accounting_no_distancia_umbral(self, mock_predict):
+    def test_privacy_accounting_new_contract(self, mock_predict):
+        """privacy_accounting expone rol/n_sal/epsilon_teorico_consulta; sin policy/review_required/budget_allowed."""
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
         data = self._post_predict()
-        self.assertNotIn("distancia_umbral", data["privacy_accounting"].get("policy", {}))
+        pa = data["privacy_accounting"]
+        for key in ("rol", "n_sal", "epsilon_teorico_consulta",
+                    "epsilon_in_total", "epsilon_out", "delta"):
+            self.assertIn(key, pa, f"Falta clave: {key}")
+        for removed in ("policy", "review_required", "budget_allowed", "selector_used"):
+            self.assertNotIn(removed, pa, f"Clave obsoleta presente: {removed}")
+        self.assertEqual(pa["n_sal"], 2)
+        self.assertEqual(
+            pa["epsilon_teorico_consulta"],
+            min(pa["epsilon_in_total"], 2 * pa["epsilon_out"]),
+        )
 
     @patch("app.model_client.predict")
-    def test_output_shield_metrics_renamed_fields(self, mock_predict):
+    def test_noise_repetitions_removed_from_response(self, mock_predict):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
-        data = self._post_predict(noise_repetitions=2)
-        metrics = data["output_shield_metrics"]
-        self.assertIsNotNone(metrics)
-        self.assertIn("_note", metrics)
-        for field in ("fraud_probability", "confidence_score"):
-            sub = metrics[field]
-            self.assertIn("mae_vs_ground_truth", sub)
-            self.assertIn("rmse_vs_ground_truth", sub)
-            self.assertIn("sample_std", sub)
-            self.assertNotIn("mae", sub)
-            self.assertNotIn("rmse", sub)
-            self.assertNotIn("noise_std", sub)
-        self.assertIn("clipping_suspected", metrics["confidence_score"])
+        data = self._post_predict()
+        self.assertNotIn("noise_repetitions", data["request_context"])
+        self.assertNotIn("noise_repetitions", data["privacy_accounting"])
+        self.assertNotIn("epsilon_out_effective_sequential_basic", data["privacy_accounting"])
+        self.assertIn("epsilon_out", data["privacy_accounting"])
+
+    @patch("app.model_client.predict")
+    def test_default_role_is_analista(self, mock_predict):
+        """Sin rol en el body, privacy_accounting.rol == ROL_DEFAULT (analista)."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        data = self._post_predict()
+        self.assertEqual(data["privacy_accounting"]["rol"], "analista")
+
+    @patch("app.model_client.predict")
+    def test_invalid_rol_returns_422(self, mock_predict):
+        """Rol inválido en el body → 422."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        payload = {**self._PAYLOAD, "rol": "no_existe"}
+        resp = self.client.post("/predict?mode=governed", json=payload)
+        self.assertEqual(resp.status_code, 422)
+
+    @patch("app.model_client.predict")
+    def test_rol_in_body_drives_epsilon_out(self, mock_predict):
+        """El rol del body elige ε_out según ROL_EPSILON_OUT."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        payload = {**self._PAYLOAD, "rol": "supervisor"}
+        resp = self.client.post("/predict?mode=governed", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["privacy_accounting"]["rol"], "supervisor")
+        self.assertEqual(data["privacy_accounting"]["epsilon_out"], 2.0)
+
+    @patch("app.model_client.predict")
+    def test_governed_ignores_epsilon_out_override(self, mock_predict):
+        """En governed, el override transaction.epsilon_out se IGNORA (independencia dato→ε)."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        payload = {**self._PAYLOAD, "epsilon_out": 9.9, "rol": "analista"}
+        resp = self.client.post("/predict?mode=governed", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["privacy_accounting"]["epsilon_out"], 0.5)
+
+    @patch("app.model_client.predict")
+    def test_governed_data_independence(self, mock_predict):
+        """Dos predicciones con p muy distinta y el mismo rol reciben el mismo ε_out."""
+        resp1_payload = {**self._PAYLOAD, "rol": "analista"}
+        resp2_payload = {**self._PAYLOAD, "rol": "analista"}
+        mock_predict.return_value = {**self._MODEL_RESPONSE, "fraud_probability": 0.01, "is_fraud": 0, "confidence_score": 0.99}
+        r1 = self.client.post("/predict?mode=governed", json=resp1_payload).json()
+        mock_predict.return_value = {**self._MODEL_RESPONSE, "fraud_probability": 0.99, "is_fraud": 1, "confidence_score": 0.99}
+        r2 = self.client.post("/predict?mode=governed", json=resp2_payload).json()
+        self.assertEqual(r1["privacy_accounting"]["epsilon_out"],
+                         r2["privacy_accounting"]["epsilon_out"])
+
+    @patch("app.model_client.predict")
+    def test_governed_scale_matches_rol(self, mock_predict):
+        """En governed, el output shield usa scale = 1/ε_out(rol) para p y conf."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        captured = []
+        real_apply = DifferentialPrivacyLayer._apply_dp
+        def spy(self, value, lower_bound, upper_bound, epsilon, delta=1e-6,
+                label="value", mechanism=None):
+            if label in ("fraud_probability", "confidence_score"):
+                captured.append((label, epsilon))
+            return real_apply(self, value, lower_bound, upper_bound, epsilon,
+                              delta=delta, label=label, mechanism=mechanism)
+        with patch.object(DifferentialPrivacyLayer, "_apply_dp", spy):
+            payload = {**self._PAYLOAD, "rol": "supervisor"}
+            r = self.client.post("/predict?mode=governed", json=payload)
+            self.assertEqual(r.status_code, 200)
+        # Dos invocaciones del output shield, ambas con ε = 2.0 (supervisor).
+        # scale Laplace = 1/ε = 0.5 (sensibilidad 1).
+        self.assertEqual(len(captured), 2)
+        labels = [lab for lab, _ in captured]
+        self.assertIn("fraud_probability", labels)
+        self.assertIn("confidence_score", labels)
+        for _, eps in captured:
+            self.assertAlmostEqual(eps, 2.0)  # cruce corregido: ambas reciben ε_out
+
+    @patch("app.model_client.predict")
+    def test_legacy_reports_effective_epsilon_out(self, mock_predict):
+        """legacy reporta el ε fijo del governor (1.0), no 0.0."""
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        data = self._post_predict(mode="legacy")
+        self.assertEqual(data["privacy_accounting"]["epsilon_out"], 1.0)
+        self.assertEqual(data["output_shield"]["epsilon_out"], 1.0)
+
+    @patch("app.model_client.predict")
+    def test_legacy_reports_epsilon_out_override(self, mock_predict):
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        payload = {**self._PAYLOAD, "epsilon_out": 2.5}
+        resp = self.client.post("/predict?mode=legacy", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["privacy_accounting"]["epsilon_out"], 2.5)
+
+    @patch("app.model_client.predict")
+    def test_raw_reports_zero_epsilon_out(self, mock_predict):
+        mock_predict.return_value = dict(self._MODEL_RESPONSE)
+        data = self._post_predict(mode="raw")
+        self.assertEqual(data["privacy_accounting"]["epsilon_out"], 0.0)
 
     @patch("app.model_client.predict")
     def test_request_context_fields(self, mock_predict):
         mock_predict.return_value = dict(self._MODEL_RESPONSE)
-        data = self._post_predict(noise_repetitions=2, mode="governed")
+        data = self._post_predict(mode="governed")
         ctx = data["request_context"]
-        self.assertEqual(ctx["noise_repetitions"], 2)
         self.assertEqual(ctx["endpoint_mode"], "governed")
         self.assertIn("feature_count", ctx)
         self.assertIn("compare_modes", ctx)
+
+    # --- ε_in por rol (input shield) -----------------------------------------
+
+    def _post_capturing_epsilon_in(self, mode="governed", model_response=None, **extra):
+        """POST /predict; devuelve (json, [ε_in que recibió realmente el input shield])."""
+        import app as app_module
+        captured = []
+        real = app_module.input_dp_layer.apply_with_detail
+
+        def spy(features, epsilon_in, delta=1e-6):
+            captured.append(epsilon_in)
+            return real(features, epsilon_in, delta)
+
+        payload = {**self._PAYLOAD, **extra}
+        respuesta = dict(model_response or self._MODEL_RESPONSE)
+        with patch.object(app_module.input_dp_layer, "apply_with_detail", spy), \
+             patch("app.model_client.predict", return_value=respuesta):
+            resp = self.client.post(f"/predict?mode={mode}", json=payload)
+        self.assertEqual(resp.status_code, 200)
+        return resp.json(), captured
+
+    def test_governed_rol_fija_epsilon_in_y_epsilon_out(self):
+        """El rol fija ε_in (el que recibe el input shield) y ε_out; garantía = min(ε_in, N_SALIDAS·ε_out)."""
+        for rol in ("analista", "supervisor"):
+            with self.subTest(rol=rol):
+                eps_in = config.ROL_EPSILON_IN[rol]
+                eps_out = config.ROL_EPSILON_OUT[rol]
+                data, aplicado = self._post_capturing_epsilon_in(rol=rol)
+                pa = data["privacy_accounting"]
+                self.assertEqual(aplicado, [eps_in])
+                self.assertEqual(pa["epsilon_in_total"], eps_in)
+                self.assertEqual(data["input_shield"]["epsilon_in_total"], eps_in)
+                self.assertEqual(pa["epsilon_out"], eps_out)
+                self.assertEqual(pa["n_sal"], config.N_SALIDAS)
+                self.assertEqual(pa["epsilon_teorico_consulta"],
+                                 min(eps_in, config.N_SALIDAS * eps_out))
+
+    def test_governed_epsilon_independent_of_transaction(self):
+        """Mismo rol con transacciones y predicciones distintas → mismo ε_in y mismo ε_out."""
+        distinta = dict(Time=99999.0, V4=-4.2, V14=3.3, Amount=25000.0)
+        modelo_a = {**self._MODEL_RESPONSE, "fraud_probability": 0.01, "is_fraud": 0, "confidence_score": 0.99}
+        modelo_b = {**self._MODEL_RESPONSE, "fraud_probability": 0.99, "is_fraud": 1, "confidence_score": 0.51}
+        for rol in ("analista", "supervisor"):
+            with self.subTest(rol=rol):
+                da, aplicado_a = self._post_capturing_epsilon_in(rol=rol, model_response=modelo_a)
+                db, aplicado_b = self._post_capturing_epsilon_in(rol=rol, model_response=modelo_b, **distinta)
+                self.assertEqual(aplicado_a, aplicado_b)
+                for clave in ("epsilon_in_total", "epsilon_out", "epsilon_teorico_consulta"):
+                    self.assertEqual(da["privacy_accounting"][clave], db["privacy_accounting"][clave])
+
+    def test_governed_ignores_epsilon_in_override(self):
+        """En governed transaction.epsilon_in no cambia el ε_in aplicado: decide el rol."""
+        data, aplicado = self._post_capturing_epsilon_in(rol="analista", epsilon_in=9.9)
+        self.assertEqual(aplicado, [config.ROL_EPSILON_IN["analista"]])
+        self.assertEqual(data["privacy_accounting"]["epsilon_in_total"], config.ROL_EPSILON_IN["analista"])
+
+    def test_raw_and_legacy_keep_baseline_epsilon_in(self):
+        """raw/legacy sin cambios: ε_in = línea base 1.0, el rol no interviene y el override se respeta."""
+        for mode in ("raw", "legacy"):
+            with self.subTest(mode=mode, caso="linea_base"):
+                data, aplicado = self._post_capturing_epsilon_in(mode=mode)
+                self.assertEqual(aplicado, [1.0])
+                self.assertEqual(data["privacy_accounting"]["epsilon_in_total"], 1.0)
+            with self.subTest(mode=mode, caso="rol_no_interviene"):
+                _, aplicado = self._post_capturing_epsilon_in(mode=mode, rol="supervisor")
+                self.assertEqual(aplicado, [1.0])
+            with self.subTest(mode=mode, caso="override"):
+                data, aplicado = self._post_capturing_epsilon_in(mode=mode, epsilon_in=3.0)
+                self.assertEqual(aplicado, [3.0])
+                self.assertEqual(data["privacy_accounting"]["epsilon_in_total"], 3.0)
+
+    def test_epsilon_teorico_consulta_in_raw_and_legacy(self):
+        """raw: solo ε_in. legacy: min(ε_in, N_SALIDAS·ε_out) con ε_out = 1.0 del governor."""
+        pa_raw = self._post_capturing_epsilon_in(mode="raw", epsilon_in=3.0)[0]["privacy_accounting"]
+        self.assertEqual(pa_raw["epsilon_teorico_consulta"], 3.0)
+        self.assertEqual(pa_raw["n_sal"], 0)
+        pa_legacy = self._post_capturing_epsilon_in(mode="legacy", epsilon_in=3.0)[0]["privacy_accounting"]
+        self.assertEqual(pa_legacy["epsilon_teorico_consulta"], 2.0)
+        self.assertEqual(pa_legacy["n_sal"], config.N_SALIDAS)
+
+    def test_invalid_rol_returns_422_in_every_mode_before_calling_model(self):
+        for mode in ("raw", "legacy", "governed"):
+            with self.subTest(mode=mode), patch("app.model_client.predict") as mock_predict:
+                resp = self.client.post(f"/predict?mode={mode}", json={**self._PAYLOAD, "rol": "no_existe"})
+                self.assertEqual(resp.status_code, 422)
+                self.assertIn("rol inválido", resp.json()["detail"])
+                mock_predict.assert_not_called()
 
 
 def run_tests():
@@ -615,12 +856,13 @@ def run_tests():
     suite = unittest.TestSuite()
 
     # Agregar tests
-    suite.addTests(loader.loadTestsFromTestCase(TestSimplePrivacyGovernor))
+    suite.addTests(loader.loadTestsFromTestCase(TestOutputEpsilonSelector))
+    suite.addTests(loader.loadTestsFromTestCase(TestInputEpsilonSelector))
+    suite.addTests(loader.loadTestsFromTestCase(TestRoleEpsilonConfig))
     suite.addTests(loader.loadTestsFromTestCase(TestPrivacyLayer))
     suite.addTests(loader.loadTestsFromTestCase(TestModelAPIClient))
     suite.addTests(loader.loadTestsFromTestCase(TestIntegration))
     suite.addTests(loader.loadTestsFromTestCase(TestNoiseMetrics))
-    suite.addTests(loader.loadTestsFromTestCase(TestFlipRate))
     suite.addTests(loader.loadTestsFromTestCase(TestClassificationMetrics))
     suite.addTests(loader.loadTestsFromTestCase(TestPrivacyMetrics))
     suite.addTests(loader.loadTestsFromTestCase(TestGovernorMonotonicity))

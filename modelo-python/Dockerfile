@@ -20,6 +20,7 @@ COPY . .
 
 # Entrenar modelo
 RUN python train_model.py
+RUN python train_credit_model.py
 
 EXPOSE 8000
 

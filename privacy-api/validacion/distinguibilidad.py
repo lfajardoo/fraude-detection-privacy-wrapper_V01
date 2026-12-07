@@ -208,9 +208,9 @@ def auditar_e2e(
     """Una corrida contra la API en mode=legacy: el MODELO forma parte de la cadena.
 
     Vecinos: `feature` en low y en high (resto fijo). Evento fijado a priori:
-    is_fraud == 1 en la salida ruidosa. Una petición por muestra
-    (noise_repetitions=1) para que las T muestras sean independientes; el
-    servidor no está sembrado, así que esta corrida no es reproducible.
+    is_fraud == 1 en la salida ruidosa. Una petición por muestra para que las
+    T muestras sean independientes; el servidor no está sembrado, así que esta
+    corrida no es reproducible.
     Por post-procesamiento ε_LB no puede superar min(ε_in/n, ε_out) si todo
     está bien. Se prueban ambos sentidos del evento (α/2 cada uno).
     """
@@ -224,13 +224,13 @@ def auditar_e2e(
             k = 0
             for _ in range(T):
                 payload = {
-                    **TRANSACCION_E2E, feature: valor, "noise_repetitions": 1,
+                    **TRANSACCION_E2E, feature: valor,
                     "epsilon_in": eps_in, "epsilon_out": eps_out,
                 }
                 r = sesion.post(f"{url.rstrip('/')}/predict", params={"mode": "legacy"},
                                 json=payload, timeout=timeout)
                 r.raise_for_status()
-                k += int(r.json()["output_shield"]["samples"][0]["is_fraud"] == 1)
+                k += int(r.json()["output_shield"]["sample"]["is_fraud"] == 1)
             ks.append(k)
     k0, k1 = ks
     a = alpha / 2.0

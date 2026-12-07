@@ -74,16 +74,16 @@ Sistema de detección de fraude que aplica **Privacidad Diferencial (DP)** sobre
   - `epsilon = 1.0`
   - `delta = 1e-6`
 
-- **Noise repetitions:** Soporta múltiples aplicaciones de ruido por request
-  - Campo: `noise_repetitions` (1-20)
-  - Predicción del modelo: **1 sola vez** (eficiente)
-  - Aplicación de ruido: **N veces** (una por repetición)
+- **Una sola muestra de ruido por request** (2026-12-05 — eliminado el campo `noise_repetitions`):
+  - Predicción del modelo: **1 sola vez**
+  - Aplicación de ruido de salida: **1 vez** por modo pedido (selector elige ε_out según rol público)
+  - Motivo: el bucle anterior multiplicaba el ε de salida consumido (composición N·ε_out). Ahora una sola muestra. Lote: usar `/evaluate`.
 
 #### Archivos Actuales
 
 ```
 privacy-api/
-├── app.py                 # Orquestación, endpoints, loop de repeticiones
+├── app.py                 # Orquestación y endpoints (una pasada por request)
 ├── governor.py            # Hardcodeado: decide() → valores fijos
 ├── privacy_layer.py       # Implementa Laplace/Gaussian, aplica ruido
 ├── client.py              # Cliente HTTP → modelo-python
@@ -95,12 +95,11 @@ privacy-api/
 #### Flujo de una Predicción
 
 ```python
-# En app.py, endpoint /predict
-for i in range(repetitions):
-    decision = governor.decide()  # Sin contexto, siempre igual
-    result_with_dp = dp_layer.apply_dp_to_response(
-        model_prediction.copy(), decision=decision
-    )
+# En app.py, endpoint /predict (una sola pasada por request, sin bucle)
+decision = governor.decide()  # Sin contexto, siempre igual
+result_with_dp = dp_layer.apply_dp_to_response(
+    model_prediction.copy(), decision=decision
+)
 ```
 
 #### Limitaciones
@@ -281,13 +280,12 @@ class PrivacyGovernor:
 #### Modificación: `app.py`
 
 ```python
-# En el loop de repeticiones, pasar contexto al governor
-for i in range(repetitions):
-    decision = governor.decide(
-        model_prediction=model_prediction,  # ← agregar
-        transaction=transaction_dict         # ← agregar
-    )
-    result_with_dp = dp_layer.apply_dp_to_response(...)
+# Pasar contexto al governor (una vez por request; ya no hay bucle de repeticiones)
+decision = governor.decide(
+    model_prediction=model_prediction,  # ← agregar
+    transaction=transaction_dict         # ← agregar
+)
+result_with_dp = dp_layer.apply_dp_to_response(...)
 ```
 
 ### Features del Árbol de Decisión
@@ -635,21 +633,16 @@ def test_full_flow_with_tree():
         "Time": 0,
         "V1": -1.35,
         ...,
-        "Amount": 149.62,
-        "noise_repetitions": 3
+        "Amount": 149.62
     })
     
     assert response.status_code == 200
     data = response.json()
     
-    # Verificar que se aplicaron 3 repeticiones
-    assert data['noise_repetitions'] == 3
-    assert len(data['results']) == 3
-    
-    # Verificar que cada resultado tiene privacy_info
-    for result in data['results']:
-        assert 'privacy_info' in result
-        assert 'epsilon' in result['privacy_info']
+    # Una sola muestra de ruido por request; noise_repetitions ya no existe
+    assert 'noise_repetitions' not in data['request_context']
+    assert isinstance(data['output_shield']['sample'], dict)
+    assert 'epsilon' in data['privacy_accounting']
 ```
 
 ---

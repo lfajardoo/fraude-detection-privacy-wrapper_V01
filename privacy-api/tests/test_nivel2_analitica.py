@@ -1,12 +1,15 @@
 """Nivel 2: fórmulas cerradas y su contraste con Monte Carlo sobre la capa real."""
 
+import csv
 import math
+from unittest import mock
 
 import numpy as np
 import pytest
 
-from validacion import analitica
-from validacion.mecanismo import construir_capa_entrada, registro_base
+import config
+from validacion import analitica, run_validacion
+from validacion.mecanismo import N_FEATURES, construir_capa_entrada, registro_base
 
 SEED = 7
 
@@ -37,6 +40,49 @@ def test_garantia_por_consulta():
     assert analitica.garantia_por_consulta(45.0, 2.0, n_salidas=2) == pytest.approx(4.0)
     with pytest.raises(ValueError):
         analitica.garantia_por_consulta(1.0, 1.0, vecindad="otra")
+
+
+@pytest.mark.parametrize("n_salidas", [0, -1])
+def test_garantia_por_consulta_rechaza_n_salidas_menor_a_1(n_salidas):
+    # n_salidas=0 daría min(ε_in, 0·ε_out) = 0: una garantía nula falsa
+    with pytest.raises(ValueError):
+        analitica.garantia_por_consulta(1.0, 1.0, n_salidas=n_salidas)
+
+
+def test_tabla_garantias_una_fila_por_rol_con_dos_salidas():
+    res = run_validacion.ejecutar_nivel2("V4", (1.0, 15.0, 45.0), (0.5, 1.0, 2.0))
+    assert res["n_salidas"] == 2
+    assert [f["rol"] for f in res["garantias"]] == list(config.ROL_EPSILON_OUT)
+    for f in res["garantias"]:
+        eps_in, eps_out = config.ROL_EPSILON_IN[f["rol"]], config.ROL_EPSILON_OUT[f["rol"]]
+        assert set(f) == {"rol", "eps_in", "eps_out", "garantia_registro", "garantia_una_feature"}
+        assert (f["eps_in"], f["eps_out"]) == (eps_in, eps_out)
+        # n_sal = 2 (con n_sal = 1 el lado de salida sería ε_out, no 2·ε_out)
+        assert f["garantia_registro"] == pytest.approx(min(eps_in, 2 * eps_out))
+        assert f["garantia_una_feature"] == pytest.approx(min(eps_in / N_FEATURES, 2 * eps_out))
+
+
+def test_tabla_garantias_no_depende_de_los_barridos():
+    base = run_validacion.ejecutar_nivel2("V4", (1.0, 15.0, 45.0), (0.5, 1.0, 2.0))["garantias"]
+    otro = run_validacion.ejecutar_nivel2("V4", (7.0,), (3.0,))["garantias"]
+    assert base == otro
+
+
+def test_tabla_garantias_aborta_con_menos_de_dos_salidas_sin_escribir(tmp_path):
+    with mock.patch.object(config, "N_SALIDAS", 1):
+        with pytest.raises(ValueError, match="al menos 2 salidas"):
+            run_validacion.ejecutar_nivel2("V4", (1.0,), (0.5,))
+        with pytest.raises(ValueError, match="al menos 2 salidas"):
+            run_validacion.main(["--nivel", "2", "--out", str(tmp_path)])
+    assert not (tmp_path / "nivel2_garantias.csv").exists()
+
+
+def test_cli_escribe_csv_de_garantias_por_rol(tmp_path):
+    assert run_validacion.main(["--nivel", "2", "--out", str(tmp_path)]) == 0
+    with (tmp_path / "nivel2_garantias.csv").open(newline="", encoding="utf-8") as fh:
+        filas = list(csv.DictReader(fh))
+    assert [f["rol"] for f in filas] == list(config.ROL_EPSILON_OUT)
+    assert list(filas[0]) == ["rol", "eps_in", "eps_out", "garantia_registro", "garantia_una_feature"]
 
 
 def test_composicion_basica():

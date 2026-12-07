@@ -14,7 +14,7 @@ from typing import Any, Dict, List, Optional
 
 from client import model_client
 from governor import GovernanceDecision, governor
-from privacy_governor_simple import gobernar_politica
+from output_epsilon_selector import select_epsilon_out
 from privacy_layer import dp_layer
 from metrics import (
     classification_report,
@@ -44,6 +44,7 @@ class BatchEvaluator:
         mode: str = "governed",
         threshold: float = 0.5,
         mechanism: Optional[str] = None,
+        rol: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
         Run the pipeline over the batch and return a full metrics report.
@@ -53,12 +54,18 @@ class BatchEvaluator:
             mode: "raw" | "legacy" | "governed" — which DP policy to apply.
             threshold: fraud_probability cutoff to binarise predictions.
             mechanism: override DP mechanism ("laplace" / "gaussian" / None).
+            rol: rol público para el selector de ε_out; None → ROL_DEFAULT.
 
         Returns:
             Structured report with noise, classification, and privacy metrics.
+
+        Raises:
+            ValueError: si el rol no está en la tabla ROL_EPSILON_OUT.
         """
         if not labeled_transactions:
             raise ValueError("labeled_transactions must not be empty")
+
+        # PENDIENTE: integrar input shield en /evaluate (fuera de alcance aquí).
 
         y_true: List[int] = []
         y_pred_original: List[int] = []
@@ -85,7 +92,7 @@ class BatchEvaluator:
             orig_prob = float(original["fraud_probability"])
 
             # Apply DP using the requested mode
-            dp_result = self._apply_dp(original.copy(), mode, mechanism)
+            dp_result = self._apply_dp(original.copy(), mode, mechanism, rol)
             noisy_prob = float(dp_result["fraud_probability"])
 
             y_true.append(true_label)
@@ -138,6 +145,7 @@ class BatchEvaluator:
         prediction: Dict[str, Any],
         mode: str,
         mechanism: Optional[str],
+        rol: Optional[str] = None,
     ) -> Dict[str, Any]:
         """Apply the DP policy matching `mode` to a single prediction dict."""
         if mode == "raw":
@@ -147,19 +155,16 @@ class BatchEvaluator:
             decision = governor.decide(mechanism=mechanism)
             return dp_layer.apply_dp_to_response(prediction, decision=decision)
 
-        # default: governed
-        policy = gobernar_politica(
-            fraud_probability=float(prediction["fraud_probability"]),
-            confidence_score=float(prediction["confidence_score"]),
-            iteracion=0,
-        )
+        # default: governed — selector depende solo del rol (público).
+        # ValueError (rol inválido) se propaga hasta /evaluate → 422.
+        epsilon_out_selected = select_epsilon_out(rol=rol)
         decision = GovernanceDecision(
             mechanism=mechanism or governor._MECHANISM,
-            epsilon=policy["epsilon_in"],
+            epsilon=epsilon_out_selected,
             delta=governor._DELTA,
-            budget_allowed=policy["politica"] != "P4",
-            epsilon_in=policy["epsilon_in"],
-            epsilon_out=policy["epsilon_out"],
+            budget_allowed=True,
+            epsilon_in=None,
+            epsilon_out=epsilon_out_selected,
         )
         return dp_layer.apply_dp_to_response(prediction, decision=decision)
 

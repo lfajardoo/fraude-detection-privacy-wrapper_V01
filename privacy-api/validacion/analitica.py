@@ -72,9 +72,17 @@ def garantia_por_consulta(
 
     Devuelve min(ε_entrada, n_salidas·ε_out). Se asume mecanismo Laplace,
     aritmética exacta (no cubre ataques de punto flotante, ver Mironov 2012).
+
+    `n_salidas` por defecto es 1 (fórmula de una sola salida). El sistema real
+    publica fraud_probability y confidence_score (config.N_SALIDAS = 2): quien
+    modele el sistema desplegado debe pasar `n_salidas=N_SALIDAS` explícitamente.
+    Con n_salidas < 1 el producto n_salidas·ε_out daría una garantía nula falsa
+    (la consulta sin salidas no tiene lado de salida que acotar): se rechaza.
     """
     if vecindad not in VECINDADES:
         raise ValueError(f"vecindad debe ser una de {VECINDADES}")
+    if n_salidas < 1:
+        raise ValueError(f"n_salidas debe ser >= 1 (recibido {n_salidas})")
     eps_entrada = eps_in if vecindad == "registro" else eps_por_feature(eps_in, n)
     return min(eps_entrada, n_salidas * eps_out)
 

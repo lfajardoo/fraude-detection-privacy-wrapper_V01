@@ -128,11 +128,17 @@ class DifferentialPrivacyLayer:
        Aplica privacidad diferencial usando los parámetros del gobernador.
        Si no se pasa decision, usa la configuración por defecto (config.py).
        """
-       # Tomar parámetros del gobernador o de config
+       # Tomar parámetros del gobernador o de config.
+       # El output shield es un solo ε (ε_out) para AMBOS campos publicados
+       # (fraud_probability y confidence_score). `epsilon_in` del dataclass
+       # pertenece al input shield y NO se lee aquí (antes se cruzaba a
+       # fraud_probability). Fallback a `decision.epsilon` cuando no hay ε_out
+       # explícito (p. ej. en legacy).
        if decision is not None:
            mechanism = decision.mechanism
-           epsilon_prob = decision.epsilon if decision.epsilon_in is None else decision.epsilon_in
-           epsilon_conf = decision.epsilon if decision.epsilon_out is None else decision.epsilon_out
+           epsilon_out = decision.epsilon if decision.epsilon_out is None else decision.epsilon_out
+           epsilon_prob = epsilon_out
+           epsilon_conf = epsilon_out
            delta = decision.delta
        else:
            mechanism = self.mechanism

@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field
 from typing import Dict, List
 import uvicorn
 from model import FraudModel
+from credit_model import CreditModel
 import os
 
 # Inicializar FastAPI
@@ -16,7 +17,7 @@ app = FastAPI(
     version="1.0.0"
 )
 
-# Cargar modelo al iniciar
+# Cargar modelo de fraude al iniciar
 try:
     fraud_model = FraudModel()
     print("Modelo cargado exitosamente")
@@ -24,6 +25,16 @@ except Exception as e:
     print(f"Error cargando modelo: {e}")
     print("  Ejecuta primero: python train_model.py")
     fraud_model = None
+
+# Cargar modelo de impago (XGBoost) al iniciar
+# Convive con fraud_model: cada uno con su propio estado, sin interferir entre sí
+try:
+    credit_model = CreditModel()
+    print("Modelo de crédito cargado exitosamente")
+except Exception as e:
+    print(f"Error cargando modelo de crédito: {e}")
+    print("  Ejecuta primero: python train_credit_model.py")
+    credit_model = None
 
 # Modelos de datos
 class Transaction(BaseModel):
@@ -82,6 +93,53 @@ class PredictionResponse(BaseModel):
     confidence_score: float = Field(..., description="Confianza en la predicción")
     message: str = Field(..., description="Mensaje interpretativo")
 
+class CreditClient(BaseModel):
+    """
+    Modelo de entrada: características de un cliente de tarjeta de crédito
+    (dataset UCI_Credit_Card, sin ID ni la columna objetivo)
+    """
+    LIMIT_BAL: float
+    SEX: int
+    EDUCATION: int
+    MARRIAGE: int
+    AGE: int
+    PAY_0: int
+    PAY_2: int
+    PAY_3: int
+    PAY_4: int
+    PAY_5: int
+    PAY_6: int
+    BILL_AMT1: float
+    BILL_AMT2: float
+    BILL_AMT3: float
+    BILL_AMT4: float
+    BILL_AMT5: float
+    BILL_AMT6: float
+    PAY_AMT1: float
+    PAY_AMT2: float
+    PAY_AMT3: float
+    PAY_AMT4: float
+    PAY_AMT5: float
+    PAY_AMT6: float
+
+    class Config:
+        json_schema_extra = {
+            "example": {
+                "LIMIT_BAL": 20000, "SEX": 2, "EDUCATION": 2, "MARRIAGE": 1, "AGE": 24,
+                "PAY_0": 2, "PAY_2": 2, "PAY_3": -1, "PAY_4": -1, "PAY_5": -2, "PAY_6": -2,
+                "BILL_AMT1": 3913, "BILL_AMT2": 3102, "BILL_AMT3": 689, "BILL_AMT4": 0,
+                "BILL_AMT5": 0, "BILL_AMT6": 0,
+                "PAY_AMT1": 0, "PAY_AMT2": 689, "PAY_AMT3": 0, "PAY_AMT4": 0,
+                "PAY_AMT5": 0, "PAY_AMT6": 0
+            }
+        }
+
+class CreditPredictionResponse(BaseModel):
+    """Modelo de salida: resultado de la predicción de impago"""
+    is_default: int = Field(..., description="0=al día, 1=impago")
+    default_probability: float = Field(..., description="Probabilidad de impago [0-1]")
+    message: str = Field(..., description="Mensaje interpretativo")
+
 # Endpoints
 @app.get("/")
 def root():
@@ -93,7 +151,9 @@ def root():
         "endpoints": {
             "predict": "/predict (POST)",
             "health": "/health (GET)",
-            "features": "/features (GET)"
+            "features": "/features (GET)",
+            "predict_credit": "/predict-credit (POST)",
+            "credit_features": "/credit/features (GET)"
         }
     }
 
@@ -102,7 +162,8 @@ def health_check():
     """Verificar estado de la API"""
     return {
         "status": "healthy" if fraud_model else "model not loaded",
-        "model_loaded": fraud_model is not None
+        "model_loaded": fraud_model is not None,
+        "credit_model_loaded": credit_model is not None
     }
 
 @app.get("/features")
@@ -114,6 +175,17 @@ def get_features():
     return {
         "features": fraud_model.get_feature_names(),
         "total": len(fraud_model.get_feature_names())
+    }
+
+@app.get("/credit/features")
+def get_credit_features():
+    """Obtener lista de características requeridas por el modelo de crédito"""
+    if not credit_model:
+        raise HTTPException(status_code=503, detail="Modelo de crédito no cargado")
+
+    return {
+        "features": credit_model.get_feature_names(),
+        "total": len(credit_model.get_feature_names())
     }
 
 @app.post("/predict", response_model=PredictionResponse)
@@ -163,6 +235,37 @@ def predict_fraud(transaction: Transaction):
             is_fraud=result['is_fraud'],
             fraud_probability=result['fraud_probability'],
             confidence_score=result['confidence_score'],
+            message=message
+        )
+
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"Error en predicción: {str(e)}")
+
+@app.post("/predict-credit", response_model=CreditPredictionResponse)
+def predict_credit(client: CreditClient):
+    """
+    Predice la probabilidad de impago de un cliente de tarjeta de crédito.
+
+    Convive con /predict (modelo de fraude): usa su propio modelo
+    (credit_model, XGBoost) sin modificar el flujo existente.
+    """
+    if not credit_model:
+        raise HTTPException(
+            status_code=503,
+            detail="Modelo de crédito no disponible. Ejecuta train_credit_model.py primero"
+        )
+
+    try:
+        client_dict = client.model_dump()
+        result = credit_model.predict(client_dict)
+
+        message = "IMPAGO PROBABLE" if result['is_default'] == 1 else "Cliente al día"
+
+        return CreditPredictionResponse(
+            is_default=result['is_default'],
+            default_probability=result['default_probability'],
             message=message
         )
 

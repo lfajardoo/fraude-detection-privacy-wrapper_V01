@@ -14,7 +14,7 @@ COPY config.py .
 COPY client.py .
 COPY privacy_layer.py .
 COPY governor.py .
-COPY privacy_governor_simple.py .
+COPY output_epsilon_selector.py .
 COPY input_privacy_layer.py .
 COPY evaluator.py .
 COPY metrics/ ./metrics/

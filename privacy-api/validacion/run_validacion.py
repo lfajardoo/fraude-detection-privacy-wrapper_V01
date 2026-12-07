@@ -27,6 +27,8 @@ from typing import Dict, List, Optional, Sequence
 from . import analitica, distinguibilidad
 from .mecanismo import FEATURE_BOUNDS, N_FEATURES, PRIVACY_API_DIR
 
+import config  # noqa: E402  (.mecanismo ya dejó PRIVACY_API_DIR en sys.path)
+
 REPO_ROOT = PRIVACY_API_DIR.parent
 OUT_POR_DEFECTO = REPO_ROOT / "results" / "validacion"
 
@@ -41,6 +43,19 @@ def ejecutar_nivel2(
     eps_out_barrido: Sequence[float],
     k_consultas: int = 100,
 ) -> Dict:
+    """Escalas analíticas (barridos) y tabla de garantías por rol.
+
+    Las `escalas` siguen usando los barridos `eps_in_barrido` / `eps_out_barrido`.
+    La tabla `garantias` NO: tiene una fila por rol, con los ε de config
+    (ROL_EPSILON_IN / ROL_EPSILON_OUT) y n_salidas = config.N_SALIDAS, que es lo que
+    el sistema desplegado publica (fraud_probability + confidence_score).
+    """
+    n_salidas = config.N_SALIDAS
+    if n_salidas < 2:
+        raise ValueError(
+            "La tabla de garantías del Nivel 2 debe generarse con al menos 2 salidas "
+            f"publicadas; N_SALIDAS={n_salidas}"
+        )
     low, high = FEATURE_BOUNDS[feature]
     delta = high - low
     v = 0.5 * (low + high)
@@ -64,13 +79,24 @@ def ejecutar_nivel2(
         })
     garantias = [
         {
-            "eps_in": ei, "eps_out": eo,
-            "garantia_registro": analitica.garantia_por_consulta(ei, eo, "registro"),
-            "garantia_una_feature": analitica.garantia_por_consulta(ei, eo, "una_feature"),
+            "rol": rol,
+            "eps_in": config.ROL_EPSILON_IN[rol],
+            "eps_out": config.ROL_EPSILON_OUT[rol],
+            "garantia_registro": analitica.garantia_por_consulta(
+                config.ROL_EPSILON_IN[rol], config.ROL_EPSILON_OUT[rol],
+                "registro", n_salidas=n_salidas,
+            ),
+            "garantia_una_feature": analitica.garantia_por_consulta(
+                config.ROL_EPSILON_IN[rol], config.ROL_EPSILON_OUT[rol],
+                "una_feature", n_salidas=n_salidas,
+            ),
         }
-        for ei in eps_in_barrido for eo in eps_out_barrido
+        for rol in config.ROL_EPSILON_OUT
     ]
-    return {"escalas": escalas, "garantias": garantias, "k_consultas": k_consultas}
+    return {
+        "escalas": escalas, "garantias": garantias,
+        "k_consultas": k_consultas, "n_salidas": n_salidas,
+    }
 
 
 # --------------------------------------------------------------------------
@@ -153,9 +179,11 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--feature", default="V4", help="feature auditada (clave de FEATURE_BOUNDS)")
     p.add_argument("--out", default=str(OUT_POR_DEFECTO))
     p.add_argument("--eps-in", type=_lista, default=list(distinguibilidad.BARRIDO_EPS_IN),
-                   help="barrido de ε_in total, separado por comas")
+                   help="barrido de ε_in total para las escalas del Nivel 2 y el Nivel 3, separado por comas "
+                        "(la tabla de garantías usa los ε por rol de config, no este barrido)")
     p.add_argument("--eps-out", type=_lista, default=list(distinguibilidad.BARRIDO_EPS_OUT),
-                   help="barrido de ε_out, separado por comas")
+                   help="barrido de ε_out para las escalas del Nivel 2 y el Nivel 3, separado por comas "
+                        "(la tabla de garantías usa los ε por rol de config, no este barrido)")
     p.add_argument("--baseline", action="store_true",
                    help="incluye la respuesta aleatorizada (diffprivlib) como baseline externo")
     p.add_argument("--eps-rr", type=_lista, default=None,
@@ -187,6 +215,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         for e in n2["escalas"]:
             a = "" if e["atenuacion"] is None else f"  a={e['atenuacion']:.4f}"
             print(f"  {e['capa']:<8} eps={e['eps']:<6g} b={e['b']:<10.4g}{a}")
+        print(f"\n== Nivel 2: garantía por consulta por rol (n_sal={n2['n_salidas']}) ==")
+        for g in n2["garantias"]:
+            print(f"  {g['rol']:<10} eps_in={g['eps_in']:<5g} eps_out={g['eps_out']:<5g} "
+                  f"registro={g['garantia_registro']:<8.4g} una_feature={g['garantia_una_feature']:.4g}")
 
     if args.nivel in ("3", "todos"):
         n3 = distinguibilidad.ejecutar_auditoria(
