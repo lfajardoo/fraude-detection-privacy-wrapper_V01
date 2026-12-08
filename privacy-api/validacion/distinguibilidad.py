@@ -27,6 +27,19 @@ from scipy.stats import beta
 from . import analitica
 from .mecanismo import FEATURE_BOUNDS, N_FEATURES, muestrear_entrada, muestrear_salida
 
+import config  # noqa: E402  (mecanismo.py ya dejó PRIVACY_API_DIR en sys.path)
+from reparto_epsilon import FEATURE_AUDITADA_UNIFORME, cargar_pesos_beta_j  # noqa: E402
+
+
+def feature_auditada_por_defecto() -> str:
+    """Feature auditada cuando no se fuerza una. Con reparto "beta_j": la de mayor β_j
+    (recibe más ε, peor caso para la privacidad). Con "uniforme": FEATURE_AUDITADA_UNIFORME.
+    """
+    if config.REPARTO_EPSILON_IN != "beta_j":
+        return FEATURE_AUDITADA_UNIFORME
+    pesos = cargar_pesos_beta_j()
+    return max(pesos, key=pesos.__getitem__)
+
 # Barrido por defecto (ε_in total → ε por feature = ε_in/15 ∈ {0.067, 1, 3}).
 BARRIDO_EPS_IN = (1.0, 15.0, 45.0)
 BARRIDO_EPS_OUT = (0.5, 1.0, 2.0)
@@ -159,18 +172,28 @@ def auditar_entrada(
     seed: int,
     factor_escala: float = 1.0,
     tipo: str = "barrido",
+    eps_feature: Optional[float] = None,
 ) -> Dict:
     """Capa de entrada. Vecinos: `feature` en low y en high. Evento: salida == high.
 
-    ε teórico = ε_in/n (vecindad una_feature). Con estos vecinos el cociente
-    teórico es exactamente e^{ε_in/n}: p₀ = ½e^{−ε_f}, p₁ = ½.
+    ε teórico por feature = ε_in/n (reparto uniforme). Con reparto β_j el llamador
+    pasa `eps_feature` = β_feature·ε_in y ese ε se usa TANTO en la cota teórica como
+    en la escala del ruido que se sortea. Con estos vecinos el cociente teórico es
+    exactamente e^{ε_f}: p₀ = ½e^{−ε_f}, p₁ = ½.
     `factor_escala` ≠ 1 inyecta un error de escala (ε real = ε_f/factor).
     """
     t0 = time.perf_counter()
     low, high = FEATURE_BOUNDS[feature]
-    eps_f = analitica.eps_por_feature(eps_in, N_FEATURES)
+    if eps_feature is None:
+        eps_f = analitica.eps_por_feature(eps_in, N_FEATURES)
+        eps_in_muestreo = eps_in
+    else:
+        eps_f = eps_feature
+        # muestrear_entrada reparte uniformemente ε/N; pasamos N·ε_f para que la
+        # feature auditada reciba exactamente ε_f = β_feature·ε_in de ruido.
+        eps_in_muestreo = eps_feature * N_FEATURES
     eps_real = eps_f / factor_escala
-    s0, s1 = muestrear_entrada(feature, eps_in, T, seed, factor_escala)
+    s0, s1 = muestrear_entrada(feature, eps_in_muestreo, T, seed, factor_escala)
     return _auditar(
         "entrada", feature, eps_in, eps_f, eps_real, s0, s1, high, T, alpha, tipo, t0,
         factor_escala=factor_escala,
@@ -350,7 +373,7 @@ def auditar_capas_por_rol(
     T_salida: int,
     alpha: float,
     seed: int,
-    feature: str = "V4",
+    feature: Optional[str] = None,
     mecanismo: str = MECANISMO_SOPORTADO,
     umbral_potencia: float = UMBRAL_POTENCIA,
     progreso: Optional[Callable[[str], None]] = None,
@@ -360,13 +383,14 @@ def auditar_capas_por_rol(
     No audita a través del modelo (no sería reproducible): usa los generadores
     instrumentados y sembrados de mecanismo.py.
 
-    - Entrada: ε_teórico = ε_in(rol)/n (vecindad una_feature), feature auditada.
+    - Entrada: ε_teórico = ε_in(rol)/n con reparto uniforme; = β_feature·ε_in(rol) con
+      reparto β_j (la feature auditada recibe su ε real). feature auditada.
     - Salida: una sola salida, ε_teórico = ε_out(rol).
     - "ninguna": control de potencia (sin ruido), no es un resultado.
     - Sin potencia → SIN_POTENCIA (nunca ε_LB = 0). Se espera en la entrada del analista.
 
-    `roles_eps`: {rol: {"eps_in": .., "eps_out": ..}}. `feature` es un parámetro
-    (hoy V4; cuando existan los β_j será la de mayor β_j, el peor caso).
+    `roles_eps`: {rol: {"eps_in": .., "eps_out": ..}}. `feature` None = feature_auditada_por_defecto()
+    (V4 con uniforme; la de mayor β_j con beta_j). Pasar una feature la fuerza.
 
     Rechaza cualquier mecanismo que no sea Laplace (el Gaussiano no está validado).
     """
@@ -375,11 +399,18 @@ def auditar_capas_por_rol(
             f"La auditoría de Nivel 3 solo admite el mecanismo '{MECANISMO_SOPORTADO}'; "
             f"'{mecanismo}' no está validado y no se audita."
         )
+    if feature is None:
+        feature = feature_auditada_por_defecto()
+    # Con reparto β_j la feature auditada recibe β_feature·ε_in (no ε_in/n). Los β_j
+    # son los mismos para todos los roles; se cargan una vez del archivo congelado.
+    pesos_beta = cargar_pesos_beta_j() if config.REPARTO_EPSILON_IN == "beta_j" else None
     log = progreso or (lambda _m: None)
     filas: list = []
     contador = 0
     for rol, eps in roles_eps.items():
-        f_in = auditar_entrada(feature, eps["eps_in"], T_entrada, alpha, seed + contador, tipo="rol")
+        eps_feature = pesos_beta[feature] * eps["eps_in"] if pesos_beta is not None else None
+        f_in = auditar_entrada(feature, eps["eps_in"], T_entrada, alpha, seed + contador,
+                               tipo="rol", eps_feature=eps_feature)
         f_in["rol"] = rol
         f_in["capa_experimento"] = "solo_entrada"
         _marcar_potencia(f_in, umbral_potencia)
@@ -426,7 +457,7 @@ def ejecutar_auditoria(
     T: int,
     alpha: float,
     seed: int,
-    feature: str = "V4",
+    feature: Optional[str] = None,
     eps_in_barrido: Sequence[float] = BARRIDO_EPS_IN,
     eps_out_barrido: Sequence[float] = BARRIDO_EPS_OUT,
     progreso: Optional[Callable[[str], None]] = None,
@@ -434,6 +465,8 @@ def ejecutar_auditoria(
     """Barrido por capa y ε + los tres controles. Devuelve filas y metadatos."""
     log = progreso or (lambda _m: None)
     techo = techo_eps_lb(T, alpha)
+    if feature is None:
+        feature = feature_auditada_por_defecto()
     eps_f_max = max(analitica.eps_por_feature(e) for e in eps_in_barrido)
     eps_max = max([eps_f_max, *eps_out_barrido])
     if eps_max >= techo:

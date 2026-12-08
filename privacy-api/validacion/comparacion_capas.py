@@ -263,7 +263,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawTextHelpFormatter)
     p.add_argument("--out", default=str(OUT_POR_DEFECTO))
     p.add_argument("--mecanismo", default="laplace", help="solo 'laplace' (el Gaussiano se rechaza)")
-    p.add_argument("--feature", default="V4", help="feature auditada (hoy V4; luego la de mayor β_j)")
+    p.add_argument("--feature", default=None,
+                   help="feature auditada (por defecto: V4 con uniforme; la de mayor β_j con beta_j)")
     p.add_argument("--T-entrada", type=int, default=50000, help="T de la auditoría de entrada (mayor que el habitual)")
     p.add_argument("--T-salida", type=int, default=50000, help="T de la auditoría de salida")
     p.add_argument("--alpha", type=float, default=0.01)
@@ -275,7 +276,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--sin-utilidad", action="store_true", help="omite el eje de utilidad (no usa el modelo)")
     args = p.parse_args(argv)
 
-    if args.feature not in FEATURE_BOUNDS:
+    if args.feature is not None and args.feature not in FEATURE_BOUNDS:
         p.error(f"--feature debe estar en {sorted(FEATURE_BOUNDS)}")
     # Rechazo del Gaussiano: solo Laplace está validado.
     if args.mecanismo != distinguibilidad.MECANISMO_SOPORTADO:
@@ -327,7 +328,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     tabla = construir_tabla(priv, util, roles)
     _escribir_csv(out / "tabla_comparacion.csv", tabla)
     _escribir_json(out / "tabla_comparacion.json", {
-        "roles_eps": re, "n_salidas": config.N_SALIDAS, "feature": args.feature,
+        "roles_eps": re, "n_salidas": config.N_SALIDAS, "feature": priv["feature"],
         "T_entrada": args.T_entrada, "T_salida": args.T_salida,
         "duracion_auditoria_entrada_s": priv["duracion_auditoria_entrada_s"],
         "filas": tabla,

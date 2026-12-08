@@ -117,6 +117,19 @@ IMPORTANCIA_METRICAS_PERMITIDAS = ("roc_auc", "average_precision")
 IMPORTANCIA_UMBRAL_DISCRIMINA = 0.55   # PROVISIONAL: por debajo ≈ azar → usar fallback
 IMPORTANCIA_N_REPETICIONES = 30        # PROVISIONAL: repeticiones de permutación
 IMPORTANCIA_SEED = 42
+# Features perturbadas por el input shield (= claves de FEATURE_BOUNDS).
+IMPORTANCIA_N_FEATURES = 15
+# Piso por feature del reparto β_j: ningún β_j queda por debajo. Requiere N·piso <= 1.
+IMPORTANCIA_PISO_BETA = 0.02           # PROVISIONAL: ajustar con los primeros resultados
+# β_j congelados (salida de validacion/calcular_beta_j.py). Versionado en git.
+BETA_J_FRAUDE = Path(__file__).resolve().parent / "validacion" / "beta_j_fraude.json"
+
+# ===== REPARTO DE ε_in ENTRE FEATURES (input shield) =====
+# "uniforme": ε_in/n por feature (comportamiento original). "beta_j": ε_j = β_j · ε_in(rol),
+# con β_j cargados UNA vez al arrancar desde BETA_J_FRAUDE. Mantener "uniforme" hasta decidir
+# con el experimento.
+REPARTO_EPSILON_IN = "uniforme"
+REPARTO_EPSILON_IN_VALIDOS = ("uniforme", "beta_j")
 
 
 def validate_role_epsilons() -> None:
@@ -157,8 +170,8 @@ def validate_importancia_config() -> None:
     - IMPORTANCIA_METRICA debe tener el modelo "fraude"; cada métrica (principal y
       fallback) debe estar en IMPORTANCIA_METRICAS_PERMITIDAS, y cada modelo debe tener
       fallback. Lanza ValueError.
-    - IMPORTANCIA_UMBRAL_DISCRIMINA en [0, 1] y IMPORTANCIA_N_REPETICIONES entero
-      positivo. Lanza ValueError.
+    - IMPORTANCIA_UMBRAL_DISCRIMINA en [0, 1], IMPORTANCIA_N_REPETICIONES entero positivo
+      e IMPORTANCIA_PISO_BETA >= 0 con N·piso <= 1. Lanza ValueError.
     - Avisa (UserWarning) si IMPORTANCIA_UMBRAL_DISCRIMINA <= 0.5: un umbral de
       "discrimina" por debajo del azar es sospechoso.
     """
@@ -187,6 +200,11 @@ def validate_importancia_config() -> None:
         raise ValueError(
             f"IMPORTANCIA_N_REPETICIONES={IMPORTANCIA_N_REPETICIONES!r} debe ser un entero positivo"
         )
+    if not 0 <= IMPORTANCIA_PISO_BETA or IMPORTANCIA_N_FEATURES * IMPORTANCIA_PISO_BETA > 1:
+        raise ValueError(
+            f"IMPORTANCIA_PISO_BETA={IMPORTANCIA_PISO_BETA} debe ser >= 0 y "
+            f"IMPORTANCIA_N_FEATURES·piso <= 1 (N={IMPORTANCIA_N_FEATURES})"
+        )
     if IMPORTANCIA_UMBRAL_DISCRIMINA <= 0.5:
         warnings.warn(
             f"IMPORTANCIA_UMBRAL_DISCRIMINA={IMPORTANCIA_UMBRAL_DISCRIMINA} <= 0.5: un umbral "
@@ -196,6 +214,16 @@ def validate_importancia_config() -> None:
         )
 
 
+def validate_reparto_epsilon_in() -> None:
+    """Valida REPARTO_EPSILON_IN. Se ejecuta al importar este módulo. Lanza ValueError."""
+    if REPARTO_EPSILON_IN not in REPARTO_EPSILON_IN_VALIDOS:
+        raise ValueError(
+            f"REPARTO_EPSILON_IN={REPARTO_EPSILON_IN!r} no es válido; "
+            f"use uno de {REPARTO_EPSILON_IN_VALIDOS}"
+        )
+
+
 validate_role_epsilons()
 validate_importancia_config()
+validate_reparto_epsilon_in()
 

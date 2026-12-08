@@ -106,14 +106,17 @@ class InputPrivacyLayer:
         features: dict,
         epsilon_in: float,
         delta: float = 1e-6,
+        pesos: Optional[Dict[str, float]] = None,
     ) -> Tuple[dict, List[dict]]:
         """
         Perturba las features con ruido DP calibrado y devuelve el dict
         perturbado junto con una lista de detalle por feature.
 
-        El presupuesto `epsilon_in` se reparte uniformemente entre las features
-        presentes en FEATURE_BOUNDS: epsilon_por_feature = epsilon_in / n.
-        La suma de los epsilon_usado es igual a epsilon_in (composición secuencial).
+        Por defecto el presupuesto `epsilon_in` se reparte uniformemente entre las
+        features presentes en FEATURE_BOUNDS: epsilon_por_feature = epsilon_in / n.
+        Si se pasa `pesos` (fracciones por feature, p. ej. β_j), epsilon_j = w_j · epsilon_in
+        con w_j normalizados sobre las features presentes. En ambos casos la suma de los
+        epsilon_used es igual a epsilon_in (composición secuencial).
 
         Parameters
         ----------
@@ -123,6 +126,9 @@ class InputPrivacyLayer:
             Presupuesto total. Si <= 0 no se aplica ruido.
         delta : float
             Probabilidad de fallo (solo relevante para mecanismo Gaussian).
+        pesos : dict[str, float] | None
+            Pesos por feature perturbada. Debe contener todas las features presentes
+            con peso > 0. None = reparto uniforme.
 
         Returns
         -------
@@ -140,17 +146,28 @@ class InputPrivacyLayer:
         if n == 0:
             return features.copy(), []
 
-        epsilon_per_feature = epsilon_in / n
+        if pesos is None:
+            epsilon_por = {f: epsilon_in / n for f in perturbables}
+        else:
+            faltan = [f for f in perturbables if f not in pesos]
+            if faltan:
+                raise ValueError(f"Faltan pesos para las features: {faltan}")
+            total = sum(pesos[f] for f in perturbables)
+            if total <= 0 or any(pesos[f] <= 0 for f in perturbables):
+                raise ValueError("Los pesos de las features perturbadas deben ser > 0")
+            epsilon_por = {f: epsilon_in * pesos[f] / total for f in perturbables}
+
         result = features.copy()
         detail: List[dict] = []
 
         for feature in perturbables:
+            epsilon_feature = epsilon_por[feature]
             low, high = FEATURE_BOUNDS[feature]
             sensitivity = high - low
             if self.mechanism == "laplace":
-                scale = sensitivity / epsilon_per_feature
+                scale = sensitivity / epsilon_feature
             else:  # gaussian
-                scale = sensitivity * math.sqrt(2.0 * math.log(1.25 / delta)) / epsilon_per_feature
+                scale = sensitivity * math.sqrt(2.0 * math.log(1.25 / delta)) / epsilon_feature
 
             original = result[feature]
             clipped = float(np.clip(original, low, high))
@@ -162,7 +179,7 @@ class InputPrivacyLayer:
                 "original": original,
                 "clipped": clipped,
                 "perturbed": perturbed,
-                "epsilon_used": epsilon_per_feature,
+                "epsilon_used": epsilon_feature,
             })
 
         return result, detail

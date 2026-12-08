@@ -770,9 +770,9 @@ class TestPredictSchema(unittest.TestCase):
         captured = []
         real = app_module.input_dp_layer.apply_with_detail
 
-        def spy(features, epsilon_in, delta=1e-6):
+        def spy(features, epsilon_in, delta=1e-6, pesos=None):
             captured.append(epsilon_in)
-            return real(features, epsilon_in, delta)
+            return real(features, epsilon_in, delta, pesos=pesos)
 
         payload = {**self._PAYLOAD, **extra}
         respuesta = dict(model_response or self._MODEL_RESPONSE)
@@ -879,9 +879,9 @@ class TestCapasPredict(unittest.TestCase):
         input_calls = []
         real_in = app_module.input_dp_layer.apply_with_detail
 
-        def spy_in(features, epsilon_in, delta=1e-6):
+        def spy_in(features, epsilon_in, delta=1e-6, pesos=None):
             input_calls.append(epsilon_in)
-            return real_in(features, epsilon_in, delta)
+            return real_in(features, epsilon_in, delta, pesos=pesos)
 
         out_labels = []
         real_out = DifferentialPrivacyLayer._apply_dp
@@ -964,6 +964,41 @@ class TestCapasPredict(unittest.TestCase):
         self.assertEqual(out_raw, [])  # raw nunca perturba la salida
         _, _, out_gov = self._run("ambas", mode="governed")
         self.assertEqual(len(out_gov), 2)  # governed perturba p y conf
+
+    def test_accounting_uniforme_escalar_y_desglose(self):
+        """Modo uniforme: epsilon_per_feature escalar (= ε_in/n) y epsilon_por_feature dict."""
+        with patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+            resp = self.client.post("/predict?mode=governed&capas=solo_entrada",
+                                    json=dict(self._PAYLOAD))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        sh = data["input_shield"]
+        n = data["request_context"]["feature_count"]
+        self.assertEqual(sh["reparto"], "uniforme")
+        self.assertAlmostEqual(sh["epsilon_per_feature"], sh["epsilon_in_total"] / n)
+        self.assertIsInstance(sh["epsilon_por_feature"], dict)
+        self.assertEqual(len(sh["epsilon_por_feature"]), n)
+        for v in sh["epsilon_por_feature"].values():
+            self.assertAlmostEqual(v, sh["epsilon_per_feature"])
+
+    def test_accounting_beta_j_escalar_null_y_desglose(self):
+        """Modo beta_j: epsilon_per_feature = null; epsilon_por_feature dict (V4 el mayor ε)."""
+        import app as app_module
+        from reparto_epsilon import cargar_pesos_beta_j
+        pesos = cargar_pesos_beta_j()
+        with patch.object(app_module, "REPARTO_EPSILON_IN", "beta_j"), \
+             patch.object(app_module, "PESOS_BETA_J", pesos), \
+             patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+            resp = self.client.post("/predict?mode=governed&capas=solo_entrada",
+                                    json=dict(self._PAYLOAD))
+        self.assertEqual(resp.status_code, 200)
+        sh = resp.json()["input_shield"]
+        self.assertEqual(sh["reparto"], "beta_j")
+        self.assertIsNone(sh["epsilon_per_feature"])
+        desg = sh["epsilon_por_feature"]
+        self.assertIsInstance(desg, dict)
+        self.assertEqual(max(desg, key=desg.get), "V4")
+        self.assertAlmostEqual(sum(desg.values()), sh["epsilon_in_total"])
 
 
 def run_tests():

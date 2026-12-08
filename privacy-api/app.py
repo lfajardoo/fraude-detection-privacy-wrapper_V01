@@ -22,7 +22,9 @@ import layer_config
 from config import (
     PRIVACY_API_HOST, PRIVACY_API_PORT, LOG_LEVEL, EVALUATION_MAX_TRANSACTIONS,
     EVALUATION_THRESHOLD, EVALUATION_MODE, ROL_DEFAULT, N_SALIDAS, EPSILON_IN_BASELINE,
+    REPARTO_EPSILON_IN,
 )
+from reparto_epsilon import cargar_pesos_beta_j
 
 # Configurar logging
 logging.basicConfig(level=LOG_LEVEL)
@@ -30,6 +32,10 @@ logger = logging.getLogger(__name__)
 
 # Singleton de la capa de privacidad en entrada
 input_dp_layer = InputPrivacyLayer()
+
+# β_j cargados UNA vez al importar (arranque). Con "uniforme" no se lee el archivo.
+# Si "beta_j" y el archivo es incoherente, la importación falla y el servicio no arranca.
+PESOS_BETA_J = cargar_pesos_beta_j() if REPARTO_EPSILON_IN == "beta_j" else None
 
 # ===== INICIALIZAR API =====
 app = FastAPI(
@@ -222,7 +228,7 @@ def predict_with_dp(
         # El vector de ruido se sortea UNA vez por request (antes del modelo).
         if entrada_on:
             perturbed_dict, input_detail = input_dp_layer.apply_with_detail(
-                transaction_dict, epsilon_in=epsilon_in_input
+                transaction_dict, epsilon_in=epsilon_in_input, pesos=PESOS_BETA_J
             )
         else:
             epsilon_in_input = None
@@ -323,9 +329,18 @@ def predict_with_dp(
                 "activa": entrada_on,
                 "mechanism": input_dp_layer.mechanism,
                 "epsilon_in_total": epsilon_in_input,
+                "reparto": REPARTO_EPSILON_IN if entrada_on else None,
+                # Escalar solo en modo uniforme (ε_in/n); null en beta_j, donde no hay
+                # un único valor. Se conserva para no romper clientes que lo leían.
                 "epsilon_per_feature": (
                     epsilon_in_input / _n_perturbed
-                    if entrada_on and _n_perturbed > 0 else None
+                    if entrada_on and REPARTO_EPSILON_IN == "uniforme" and _n_perturbed
+                    else None
+                ),
+                # ε real por feature perturbada (ambos modos), tomado del detalle del shield.
+                "epsilon_por_feature": (
+                    {d["feature"]: d["epsilon_used"] for d in input_detail}
+                    if entrada_on else None
                 ),
                 # ruido de entrada sorteado UNA vez por request (antes del modelo)
                 "noise_resampled_per": "request",
