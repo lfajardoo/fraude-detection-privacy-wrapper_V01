@@ -256,8 +256,27 @@ wrapper el XPASS estricto avisará de que hay que quitar la marca.
   Y el cruce de ε en `privacy_layer.apply_dp_to_response` (donde `epsilon_prob` tomaba el ε de
   *entrada* en lugar del de *salida*) ya está corregido: el output shield usa solo ε_out para
   `fraud_probability` y `confidence_score`.
+- **2026-12-06 — capas encendibles/apagables y experimento de comparación (Parte A + B).**
+  Parámetro de experimento `capas` (`ambas` | `solo_entrada` | `solo_salida` | `ninguna`,
+  `layer_config.py`) en `/predict`, sus alias y `/evaluate`, independiente del modo y del rol:
+  cuando una capa está encendida su ε se decide como siempre; apagarla = **no añadir ruido**
+  (no un ε enorme). `solo_salida` y `ninguna` entregan features sin proteger al modelo: solo en
+  modo laboratorio (`EVALUATION_MODE = True`), fuera se rechazan con 403. La respuesta reporta
+  qué capas estuvieron activas y con qué ε (`layer_experiment`), y la garantía por consulta se
+  calcula según las capas activas. **`/evaluate` ahora aplica de verdad el ruido de entrada**
+  cuando la configuración lo pide (cierra el pendiente histórico). El experimento de dos ejes
+  (`validacion/comparacion_capas.py`) audita cada capa aislada por rol (ε_LB, Nivel 3; entrada
+  contra ε_in/n, salida contra ε_out; `ninguna` como control de potencia; "sin potencia" nunca
+  ε_LB = 0) y cruza con la utilidad de la cadena completa en las cuatro configuraciones y los dos
+  roles; para `ambas` la privacidad de referencia es la garantía analítica del Nivel 2. Solo
+  Laplace: el experimento se niega a auditar el Gaussiano. Resultados en
+  `results/comparacion_capas/`.
 
 ## Trabajo pendiente (fuera de alcance, no implementado)
+
+- Reparto de ε_in por relevancia de features (β_j); la feature auditada ya es un parámetro
+  (hoy `V4`) para que, cuando existan los β_j, sea la de mayor β_j (el peor caso).
+- Contador / acumulador de consultas por cliente.
 
 - Autenticar el rol: hoy lo declara el cliente en el body (`rol`), así que la garantía de la tabla
   por rol vale para el rol *aplicado* y un cliente puede declarar el de menor protección.

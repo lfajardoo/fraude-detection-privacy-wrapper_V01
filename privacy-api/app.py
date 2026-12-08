@@ -18,6 +18,7 @@ from input_privacy_layer import InputPrivacyLayer, FEATURE_BOUNDS
 from governor import GovernanceDecision, governor
 from output_epsilon_selector import select_epsilon_in, select_epsilon_out
 from evaluator import batch_evaluator
+import layer_config
 from config import (
     PRIVACY_API_HOST, PRIVACY_API_PORT, LOG_LEVEL, EVALUATION_MAX_TRANSACTIONS,
     EVALUATION_THRESHOLD, EVALUATION_MODE, ROL_DEFAULT, N_SALIDAS, EPSILON_IN_BASELINE,
@@ -158,6 +159,7 @@ def predict_with_dp(
     mode: str = "governed",
     compare_modes: bool = False,
     mechanism: Optional[str] = None,
+    capas: str = "ambas",
 ):
     """
     Predicción con privacidad diferencial: una sola respuesta por request.
@@ -181,6 +183,18 @@ def predict_with_dp(
         if selected_mode not in {"raw", "legacy", "governed"}:
             raise ValueError("mode debe ser raw, legacy o governed")
 
+        # Configuración de capas del experimento (Parte A). Independiente del modo y
+        # del rol. ConfiguracionCapasInvalida → 400; las configuraciones de laboratorio
+        # (que exponen features sin proteger al modelo) fuera de laboratorio → 403.
+        try:
+            capas_cfg = layer_config.validar_laboratorio(capas)
+        except layer_config.ConfiguracionCapasInvalida as exc:
+            raise HTTPException(status_code=400, detail=str(exc))
+        except layer_config.RequiereLaboratorio as exc:
+            raise HTTPException(status_code=403, detail=str(exc))
+        entrada_on = layer_config.entrada_activa(capas_cfg)
+        salida_on = layer_config.salida_activa(capas_cfg)
+
         # El rol decide ε_in y ε_out (en governed). Se valida en TODOS los modos y antes
         # de tocar el modelo; rol inválido → 422. Ambos selectores reciben el mismo rol.
         rol_selected = transaction.rol if transaction.rol is not None else ROL_DEFAULT
@@ -202,10 +216,17 @@ def predict_with_dp(
         else:
             epsilon_in_input = EPSILON_IN_BASELINE
 
-        # Input DP: el vector de ruido de entrada se sortea UNA vez por request
-        # (antes del modelo) → noise_resampled_per = "request"
-        perturbed_dict, input_detail = input_dp_layer.apply_with_detail(transaction_dict, epsilon_in=epsilon_in_input)
         _n_perturbed = len([f for f in FEATURE_BOUNDS if f in transaction_dict])
+        # Input DP: solo si la capa de entrada está encendida. Apagada = NO añadir
+        # ruido en absoluto (el modelo recibe las features tal cual; solo-laboratorio).
+        # El vector de ruido se sortea UNA vez por request (antes del modelo).
+        if entrada_on:
+            perturbed_dict, input_detail = input_dp_layer.apply_with_detail(
+                transaction_dict, epsilon_in=epsilon_in_input
+            )
+        else:
+            epsilon_in_input = None
+            perturbed_dict, input_detail = dict(transaction_dict), []
 
         # 1. modelo-python: predice una sola vez (la predicción es determinista)
         model_prediction = model_client.predict(perturbed_dict)
@@ -225,25 +246,32 @@ def predict_with_dp(
             epsilon_out=epsilon_out_selected,
         )
 
+        # El output shield añade ruido solo si la capa de salida está encendida Y el
+        # modo lo contempla (raw nunca lleva ruido de salida). Apagada = NO añadir
+        # ruido: se publica la predicción cruda del modelo.
+        aplicar_salida = salida_on and selected_mode in ("legacy", "governed")
         legacy_result = None
         governed_result = None
-        if compare_modes or selected_mode == "legacy":
+        if compare_modes or (aplicar_salida and selected_mode == "legacy"):
             legacy_result = dp_layer.apply_dp_to_response(
                 model_prediction.copy(), decision=legacy_decision
             )
-        if compare_modes or selected_mode == "governed":
+        if compare_modes or (aplicar_salida and selected_mode == "governed"):
             governed_result = dp_layer.apply_dp_to_response(
                 model_prediction.copy(), decision=governed_decision
             )
-        result_with_dp = {
-            "raw": raw_result,
-            "legacy": legacy_result,
-            "governed": governed_result,
-        }[selected_mode]
-        selected_decision = {
-            "legacy": legacy_decision,
-            "governed": governed_decision,
-        }.get(selected_mode)
+        if aplicar_salida:
+            result_with_dp = {
+                "legacy": legacy_result,
+                "governed": governed_result,
+            }[selected_mode]
+            selected_decision = {
+                "legacy": legacy_decision,
+                "governed": governed_decision,
+            }[selected_mode]
+        else:
+            result_with_dp = raw_result
+            selected_decision = None
 
         orig_prob = float(model_prediction["fraud_probability"])
         orig_conf = float(model_prediction["confidence_score"])
@@ -259,11 +287,9 @@ def predict_with_dp(
             "confidence_score": orig_conf,
         }
         applied_to_fields = (
-            []
-            if selected_mode == "raw"
-            else ["fraud_probability", "confidence_score"]
+            ["fraud_probability", "confidence_score"] if aplicar_salida else []
         )
-        # ε efectivo del output shield
+        # ε efectivo del output shield (0.0 cuando la salida no lleva ruido).
         if selected_decision is None:
             epsilon_out = 0.0
         elif selected_decision.epsilon_out is not None:
@@ -271,22 +297,42 @@ def predict_with_dp(
         else:
             epsilon_out = selected_decision.epsilon
 
+        n_sal_val = N_SALIDAS if aplicar_salida else 0
+        # Garantía por consulta según qué capas estén activas (dos cotas independientes):
+        #   entrada → ε_in (post-procesamiento no la degrada); salida → n_sal·ε_out.
+        #   ambas = min(·,·); solo una capa = esa cota; ninguna = sin garantía (None).
+        if entrada_on and aplicar_salida:
+            epsilon_teorico_consulta = min(epsilon_in_input, n_sal_val * epsilon_out)
+        elif entrada_on:
+            epsilon_teorico_consulta = epsilon_in_input
+        elif aplicar_salida:
+            epsilon_teorico_consulta = n_sal_val * epsilon_out
+        else:
+            epsilon_teorico_consulta = None
+
         response: Dict[str, Any] = {
             "request_context": {
                 "endpoint_mode": selected_mode,
                 "compare_modes": compare_modes,
                 "feature_count": _n_perturbed,
+                "capas": capas_cfg.value,
+                "laboratorio": layer_config.laboratorio_activo(),
             },
             "ground_truth": ground_truth,
             "input_shield": {
+                "activa": entrada_on,
                 "mechanism": input_dp_layer.mechanism,
                 "epsilon_in_total": epsilon_in_input,
-                "epsilon_per_feature": epsilon_in_input / _n_perturbed if _n_perturbed > 0 else 0.0,
+                "epsilon_per_feature": (
+                    epsilon_in_input / _n_perturbed
+                    if entrada_on and _n_perturbed > 0 else None
+                ),
                 # ruido de entrada sorteado UNA vez por request (antes del modelo)
                 "noise_resampled_per": "request",
                 "perturbation_detail": input_detail if EVALUATION_MODE else None,
             },
             "output_shield": {
+                "activa": aplicar_salida,
                 "mechanism": selected_decision.mechanism if selected_decision is not None else None,
                 "epsilon_out": epsilon_out,
                 "applied_to_fields": applied_to_fields,
@@ -297,21 +343,23 @@ def predict_with_dp(
                     "message": result_with_dp.get("message", ""),
                 },
             },
+            # Parte A: qué capas estuvieron activas y con qué ε (None = capa apagada).
+            "layer_experiment": {
+                **layer_config.descripcion(capas_cfg),
+                "epsilon_in_aplicado": epsilon_in_input if entrada_on else None,
+                "epsilon_out_aplicado": epsilon_out if aplicar_salida else None,
+            },
             "privacy_accounting": {
                 "epsilon_in_total": epsilon_in_input,
                 "epsilon_out": epsilon_out,
                 "delta": selected_decision.delta if selected_decision is not None else 0.0,
                 "rol": rol_selected if selected_mode == "governed" else None,
-                # n_sal = N_SALIDAS en governed/legacy (fraud_probability + confidence_score);
-                # 0 en raw (sin output shield).
-                "n_sal": 0 if selected_mode == "raw" else N_SALIDAS,
-                # Garantía por consulta tras composición básica del output shield:
-                #   min(ε_entrada, n_sal · ε_out)   (post-procesamiento no cambia ε_in)
-                # En raw: solo ε_entrada (no hay output shield).
-                "epsilon_teorico_consulta": (
-                    epsilon_in_input if selected_mode == "raw"
-                    else min(epsilon_in_input, N_SALIDAS * epsilon_out)
-                ),
+                "entrada_activa": entrada_on,
+                "salida_activa": aplicar_salida,
+                # n_sal = N_SALIDAS si el output shield publicó ruido; 0 si no.
+                "n_sal": n_sal_val,
+                # Garantía por consulta: min(ε_entrada, n_sal·ε_out) con las capas activas.
+                "epsilon_teorico_consulta": epsilon_teorico_consulta,
             },
         }
 
@@ -344,15 +392,31 @@ def predict_with_dp(
 
 
 @app.post("/predict-laplace")
-def predict_laplace(transaction: Transaction):
+def predict_laplace(
+    transaction: Transaction,
+    mode: str = "governed",
+    compare_modes: bool = False,
+    capas: str = "ambas",
+):
     """Alias: fuerza Laplace sin modificar estado global."""
-    return predict_with_dp(transaction, mechanism="laplace")
+    return predict_with_dp(
+        transaction, mode=mode, compare_modes=compare_modes,
+        mechanism="laplace", capas=capas,
+    )
 
 
 @app.post("/predict-gaussian")
-def predict_gaussian(transaction: Transaction):
+def predict_gaussian(
+    transaction: Transaction,
+    mode: str = "governed",
+    compare_modes: bool = False,
+    capas: str = "ambas",
+):
     """Alias: fuerza Gaussian sin modificar estado global."""
-    return predict_with_dp(transaction, mechanism="gaussian")
+    return predict_with_dp(
+        transaction, mode=mode, compare_modes=compare_modes,
+        mechanism="gaussian", capas=capas,
+    )
 
 
 # ===== EVALUATION ENDPOINT =====
@@ -390,6 +454,7 @@ class EvaluationRequest(BaseModel):
     )
     mechanism: Optional[str] = Field(None, description="Override DP mechanism")
     rol: Optional[str] = Field(None, description="Rol público del cliente para el selector de ε_out. None → ROL_DEFAULT.")
+    capas: str = Field("ambas", description="Configuración de capas (Parte A): ambas | solo_entrada | solo_salida | ninguna")
 
 
 @app.post("/evaluate")
@@ -408,6 +473,14 @@ def evaluate(request: EvaluationRequest):
                    f"got {len(request.transactions)}",
         )
 
+    # Configuración de capas: inválida → 400; laboratorio fuera de laboratorio → 403.
+    try:
+        capas_cfg = layer_config.validar_laboratorio(request.capas)
+    except layer_config.ConfiguracionCapasInvalida as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except layer_config.RequiereLaboratorio as exc:
+        raise HTTPException(status_code=403, detail=str(exc))
+
     labeled = [t.model_dump() for t in request.transactions]
 
     try:
@@ -417,6 +490,7 @@ def evaluate(request: EvaluationRequest):
             threshold=request.threshold,
             mechanism=request.mechanism,
             rol=request.rol,
+            capas=capas_cfg.value,
         )
         return report
 

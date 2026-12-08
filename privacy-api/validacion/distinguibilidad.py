@@ -38,6 +38,18 @@ COMPATIBLE = "compatible"
 VIOLACION = "VIOLACIÓN"
 SIN_POTENCIA = "sin potencia"
 
+# Solo Laplace está validado para la auditoría empírica (los generadores
+# instrumentados en mecanismo.py son Laplace). El Gaussiano no se audita.
+MECANISMO_SOPORTADO = "laplace"
+
+# Resolución mínima (eps_lb_esperado / ε_teórico) para considerar que la
+# auditoría TIENE potencia para resolver el ε del mecanismo con este T. Por
+# debajo, el ε_LB observado es ≈ 0 y no es informativo: se reporta "sin potencia"
+# en vez de ε_LB = 0. 0.8 elegido para que la salida de ambos roles y la entrada
+# del supervisor (ε_f ≈ 0.27) resuelvan, pero no la entrada del analista
+# (ε_f ≈ 0.067), con el T asequible en ~10 min.
+UMBRAL_POTENCIA = 0.8
+
 
 # --------------------------------------------------------------------------
 # Estadística
@@ -309,6 +321,105 @@ def control_error_inyectado(
         "bug inyectado detectado" if detectado
         else "HALLAZGO: el bug inyectado NO fue detectado pese a ser detectable",
     )
+
+
+def _marcar_potencia(fila: Dict, umbral: float = UMBRAL_POTENCIA) -> Dict:
+    """Reporta 'sin potencia' cuando la resolución a priori es insuficiente.
+
+    `resolucion = eps_lb_esperado(ε_real) / ε_teórico`. Si es < `umbral`, el T no
+    resuelve el ε del mecanismo y el ε_LB observado (≈ 0) no es informativo: se
+    marca SIN_POTENCIA en vez de dejar un ε_LB = 0 engañoso. NO pisa una VIOLACIÓN
+    (que sería un hallazgo real). Añade las claves `sin_potencia` y, si aplica,
+    `sin_potencia_detalle`.
+    """
+    resol = fila.get("resolucion") or 0.0
+    if fila["veredicto"] != VIOLACION and resol < umbral:
+        fila["veredicto"] = SIN_POTENCIA
+        fila["sin_potencia"] = True
+        fila["sin_potencia_detalle"] = (
+            f"resolucion {resol:.2f} < umbral {umbral}: el T no resuelve el ε del mecanismo"
+        )
+    else:
+        fila["sin_potencia"] = fila["veredicto"] == SIN_POTENCIA
+    return fila
+
+
+def auditar_capas_por_rol(
+    roles_eps: Dict[str, Dict[str, float]],
+    T_entrada: int,
+    T_salida: int,
+    alpha: float,
+    seed: int,
+    feature: str = "V4",
+    mecanismo: str = MECANISMO_SOPORTADO,
+    umbral_potencia: float = UMBRAL_POTENCIA,
+    progreso: Optional[Callable[[str], None]] = None,
+) -> Dict:
+    """Audita CADA capa aislada, por rol, con el ε del rol (Parte B, privacidad).
+
+    No audita a través del modelo (no sería reproducible): usa los generadores
+    instrumentados y sembrados de mecanismo.py.
+
+    - Entrada: ε_teórico = ε_in(rol)/n (vecindad una_feature), feature auditada.
+    - Salida: una sola salida, ε_teórico = ε_out(rol).
+    - "ninguna": control de potencia (sin ruido), no es un resultado.
+    - Sin potencia → SIN_POTENCIA (nunca ε_LB = 0). Se espera en la entrada del analista.
+
+    `roles_eps`: {rol: {"eps_in": .., "eps_out": ..}}. `feature` es un parámetro
+    (hoy V4; cuando existan los β_j será la de mayor β_j, el peor caso).
+
+    Rechaza cualquier mecanismo que no sea Laplace (el Gaussiano no está validado).
+    """
+    if mecanismo != MECANISMO_SOPORTADO:
+        raise ValueError(
+            f"La auditoría de Nivel 3 solo admite el mecanismo '{MECANISMO_SOPORTADO}'; "
+            f"'{mecanismo}' no está validado y no se audita."
+        )
+    log = progreso or (lambda _m: None)
+    filas: list = []
+    contador = 0
+    for rol, eps in roles_eps.items():
+        f_in = auditar_entrada(feature, eps["eps_in"], T_entrada, alpha, seed + contador, tipo="rol")
+        f_in["rol"] = rol
+        f_in["capa_experimento"] = "solo_entrada"
+        _marcar_potencia(f_in, umbral_potencia)
+        filas.append(control_mecanismo_correcto(f_in))
+        log(f"[{rol}] entrada ε_f={f_in['eps_teorico']:.3f}: {f_in['veredicto']} "
+            f"(eps_lb={f_in['eps_lb']:.3f}, resol={f_in['resolucion']:.2f})")
+        contador += 1
+
+        f_out = auditar_salida(eps["eps_out"], T_salida, alpha, seed + contador, tipo="rol")
+        f_out["rol"] = rol
+        f_out["capa_experimento"] = "solo_salida"
+        _marcar_potencia(f_out, umbral_potencia)
+        filas.append(control_mecanismo_correcto(f_out))
+        log(f"[{rol}] salida ε_out={f_out['eps_teorico']:.3f}: {f_out['veredicto']} "
+            f"(eps_lb={f_out['eps_lb']:.3f}, resol={f_out['resolucion']:.2f})")
+        contador += 1
+
+    # "ninguna" = control de potencia (sin ruido alcanza el techo), no resultado.
+    ctrl_in = control_sin_ruido("entrada", feature, T_entrada, alpha, seed + 9000)
+    ctrl_in["rol"] = "ninguna"
+    ctrl_in["capa_experimento"] = "ninguna"
+    ctrl_out = control_sin_ruido("salida", feature, T_salida, alpha, seed + 9001)
+    ctrl_out["rol"] = "ninguna"
+    ctrl_out["capa_experimento"] = "ninguna"
+    filas.extend([ctrl_in, ctrl_out])
+    log(f"[ninguna] control de potencia: entrada eps_lb={ctrl_in['eps_lb']:.3f}, "
+        f"salida eps_lb={ctrl_out['eps_lb']:.3f} (techo entrada {ctrl_in['techo']:.3f})")
+
+    return {
+        "T_entrada": T_entrada,
+        "T_salida": T_salida,
+        "alpha": alpha,
+        "seed": seed,
+        "feature": feature,
+        "mecanismo": mecanismo,
+        "umbral_potencia": umbral_potencia,
+        "n_features": N_FEATURES,
+        "filas": filas,
+        "controles_ok": all(f.get("control_ok", True) for f in filas),
+    }
 
 
 def ejecutar_auditoria(

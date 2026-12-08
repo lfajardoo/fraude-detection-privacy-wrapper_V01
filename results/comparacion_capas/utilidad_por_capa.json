@@ -1,0 +1,526 @@
+{
+  "analista": {
+    "ambas": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "ambas",
+      "entrada_activa": true,
+      "salida_activa": true,
+      "epsilon_in": 1.0,
+      "epsilon_out": 0.5,
+      "rol": "analista",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.4744527002344544,
+          "rmse": 0.6569927138965275,
+          "rmse_mae_ratio": 1.3847380646624405,
+          "noise_std": 0.4544601867637685,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 142,
+          "fp": 130,
+          "tn": 120,
+          "fn": 108
+        },
+        "accuracy": 0.524,
+        "fnr": 0.432,
+        "f1": 0.5440613026819924,
+        "informedness": 0.04800000000000004,
+        "markedness": 0.04837461300309598,
+        "mcc": 0.04818694246524269,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.5634408602150538,
+        "f1": 0.5883453622026197,
+        "informedness": 0.05581395348837215,
+        "mcc": 0.05547950410914822
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.5440613026819924,
+        "utility_retention": 0.5883453622026197,
+        "risk_noise_correlation": -0.07960582355144238,
+        "n_samples": 500
+      }
+    },
+    "solo_entrada": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "solo_entrada",
+      "entrada_activa": true,
+      "salida_activa": false,
+      "epsilon_in": 1.0,
+      "epsilon_out": null,
+      "rol": "analista",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.5108200611959091,
+          "rmse": 0.6893886146922085,
+          "rmse_mae_ratio": 1.3495723192198887,
+          "noise_std": 0.46294657051008586,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 147,
+          "fp": 147,
+          "tn": 103,
+          "fn": 103
+        },
+        "accuracy": 0.5,
+        "fnr": 0.412,
+        "f1": 0.5404411764705882,
+        "informedness": 0.0,
+        "markedness": 0.0,
+        "mcc": 0.0,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.5376344086021505,
+        "f1": 0.5844305745554036,
+        "informedness": 0.0,
+        "mcc": 0.0
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.5404411764705882,
+        "utility_retention": 0.5844305745554036,
+        "risk_noise_correlation": -0.18133556259226558,
+        "n_samples": 500
+      }
+    },
+    "solo_salida": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "solo_salida",
+      "entrada_activa": false,
+      "salida_activa": true,
+      "epsilon_in": null,
+      "epsilon_out": 0.5,
+      "rol": "analista",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.3920645660816471,
+          "rmse": 0.593091122681476,
+          "rmse_mae_ratio": 1.5127383956395726,
+          "noise_std": 0.4450196128563137,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 136,
+          "fp": 93,
+          "tn": 157,
+          "fn": 114
+        },
+        "accuracy": 0.586,
+        "fnr": 0.456,
+        "f1": 0.5678496868475992,
+        "informedness": 0.17200000000000015,
+        "markedness": 0.17322225624002963,
+        "mcc": 0.17261004626986554,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.6301075268817203,
+        "f1": 0.6140700101956597,
+        "informedness": 0.2000000000000002,
+        "mcc": 0.19873267074823606
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.5678496868475992,
+        "utility_retention": 0.6140700101956597,
+        "risk_noise_correlation": 0.05768788883512925,
+        "n_samples": 500
+      }
+    },
+    "ninguna": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "ninguna",
+      "entrada_activa": false,
+      "salida_activa": false,
+      "epsilon_in": null,
+      "epsilon_out": null,
+      "rol": "analista",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rmse_mae_ratio": null,
+          "noise_std": 0.0,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 1.0,
+        "f1": 1.0,
+        "informedness": 1.0,
+        "mcc": 1.0
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.9247311827956989,
+        "utility_retention": 1.0,
+        "risk_noise_correlation": 0.0,
+        "n_samples": 500
+      }
+    }
+  },
+  "supervisor": {
+    "ambas": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "ambas",
+      "entrada_activa": true,
+      "salida_activa": true,
+      "epsilon_in": 4.0,
+      "epsilon_out": 2.0,
+      "rol": "supervisor",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.4842119649864682,
+          "rmse": 0.6384485575533487,
+          "rmse_mae_ratio": 1.3185311469351875,
+          "noise_std": 0.4161193742255879,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 145,
+          "fp": 132,
+          "tn": 118,
+          "fn": 105
+        },
+        "accuracy": 0.526,
+        "fnr": 0.42,
+        "f1": 0.5502846299810247,
+        "informedness": 0.052000000000000046,
+        "markedness": 0.05261368603389949,
+        "mcc": 0.052305943006151566,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.5655913978494623,
+        "f1": 0.5950752393980848,
+        "informedness": 0.06046511627906983,
+        "mcc": 0.06022186989838188
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.5502846299810247,
+        "utility_retention": 0.5950752393980848,
+        "risk_noise_correlation": -0.08703549854920185,
+        "n_samples": 500
+      }
+    },
+    "solo_entrada": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "solo_entrada",
+      "entrada_activa": true,
+      "salida_activa": false,
+      "epsilon_in": 4.0,
+      "epsilon_out": null,
+      "rol": "supervisor",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.5106316632744231,
+          "rmse": 0.6909678948073215,
+          "rmse_mae_ratio": 1.353163041979209,
+          "noise_std": 0.4655018110770976,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 146,
+          "fp": 154,
+          "tn": 96,
+          "fn": 104
+        },
+        "accuracy": 0.484,
+        "fnr": 0.416,
+        "f1": 0.5309090909090909,
+        "informedness": -0.03200000000000003,
+        "markedness": -0.033333333333333326,
+        "mcc": 0.03265986323710905,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.5204301075268817,
+        "f1": 0.574122621564482,
+        "informedness": -0.037209302325581436,
+        "mcc": 0.03760257289564232
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.5309090909090909,
+        "utility_retention": 0.574122621564482,
+        "risk_noise_correlation": -0.2153442935684746,
+        "n_samples": 500
+      }
+    },
+    "solo_salida": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "solo_salida",
+      "entrada_activa": false,
+      "salida_activa": true,
+      "epsilon_in": null,
+      "epsilon_out": 2.0,
+      "rol": "supervisor",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.2270376590693396,
+          "rmse": 0.38759143447417,
+          "rmse_mae_ratio": 1.707168035747742,
+          "noise_std": 0.3141353552882247,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 190,
+          "fp": 49,
+          "tn": 201,
+          "fn": 60
+        },
+        "accuracy": 0.782,
+        "fnr": 0.24,
+        "f1": 0.7770961145194274,
+        "informedness": 0.5640000000000001,
+        "markedness": 0.5650940220266434,
+        "mcc": 0.5645467460033995,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 0.8408602150537634,
+        "f1": 0.8403481238407762,
+        "informedness": 0.6558139534883722,
+        "mcc": 0.6499846620750752
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.7770961145194274,
+        "utility_retention": 0.8403481238407762,
+        "risk_noise_correlation": -0.0148364854295149,
+        "n_samples": 500
+      }
+    },
+    "ninguna": {
+      "n_transactions": 500,
+      "n_errors": 0,
+      "errors": [],
+      "mode": "governed",
+      "threshold": 0.5,
+      "capas": "ninguna",
+      "entrada_activa": false,
+      "salida_activa": false,
+      "epsilon_in": null,
+      "epsilon_out": null,
+      "rol": "supervisor",
+      "noise_metrics": {
+        "fraud_probability": {
+          "mae": 0.0,
+          "rmse": 0.0,
+          "rmse_mae_ratio": null,
+          "noise_std": 0.0,
+          "n_samples": 500
+        }
+      },
+      "classification_original": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "classification_with_dp": {
+        "confusion_matrix": {
+          "tp": 215,
+          "fp": 0,
+          "tn": 250,
+          "fn": 35
+        },
+        "accuracy": 0.93,
+        "fnr": 0.14,
+        "f1": 0.9247311827956989,
+        "informedness": 0.8599999999999999,
+        "markedness": 0.8771929824561404,
+        "mcc": 0.868553950490285,
+        "n_samples": 500
+      },
+      "utility_retention": {
+        "accuracy": 1.0,
+        "f1": 1.0,
+        "informedness": 1.0,
+        "mcc": 1.0
+      },
+      "privacy_utility": {
+        "utility_original": 0.9247311827956989,
+        "utility_with_dp": 0.9247311827956989,
+        "utility_retention": 1.0,
+        "risk_noise_correlation": 0.0,
+        "n_samples": 500
+      }
+    }
+  }
+}

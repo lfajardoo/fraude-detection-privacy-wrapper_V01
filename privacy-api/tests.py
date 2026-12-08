@@ -850,6 +850,122 @@ class TestPredictSchema(unittest.TestCase):
                 mock_predict.assert_not_called()
 
 
+# ===========================================================================
+# Tests del parámetro de capas en /predict (Parte A)
+# ===========================================================================
+
+@unittest.skipUnless(_HAS_FASTAPI, "fastapi not installed")
+class TestCapasPredict(unittest.TestCase):
+    """Nivel 1: cada configuración de `capas` añade ruido solo donde corresponde."""
+
+    _MODEL_RESPONSE = {
+        "is_fraud": 1, "fraud_probability": 0.85, "confidence_score": 0.90,
+        "message": "FRAUDE DETECTADO",
+    }
+    _PAYLOAD = {
+        "Time": 0.0, "V1": -1.35, "V2": -0.07, "V3": 2.53, "V4": 1.38, "V5": -0.33,
+        "V6": 0.46, "V7": 0.24, "V8": 0.10, "V9": 0.36, "V10": 0.09, "V11": -0.55,
+        "V12": -0.62, "V13": -0.99, "V14": -0.31, "Amount": 149.62,
+    }
+
+    def setUp(self):
+        from fastapi.testclient import TestClient
+        from app import app
+        self.client = TestClient(app)
+
+    def _run(self, capas, mode="governed"):
+        """POST /predict?capas=…; devuelve (resp, lista_eps_in_del_input, labels_output)."""
+        import app as app_module
+        input_calls = []
+        real_in = app_module.input_dp_layer.apply_with_detail
+
+        def spy_in(features, epsilon_in, delta=1e-6):
+            input_calls.append(epsilon_in)
+            return real_in(features, epsilon_in, delta)
+
+        out_labels = []
+        real_out = DifferentialPrivacyLayer._apply_dp
+
+        def spy_out(self, value, lower_bound, upper_bound, epsilon, delta=1e-6,
+                    label="value", mechanism=None):
+            if label in ("fraud_probability", "confidence_score"):
+                out_labels.append(label)
+            return real_out(self, value, lower_bound, upper_bound, epsilon,
+                            delta=delta, label=label, mechanism=mechanism)
+
+        with patch.object(app_module.input_dp_layer, "apply_with_detail", spy_in), \
+             patch.object(DifferentialPrivacyLayer, "_apply_dp", spy_out), \
+             patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+            resp = self.client.post(f"/predict?mode={mode}&capas={capas}", json=dict(self._PAYLOAD))
+        return resp, input_calls, out_labels
+
+    def test_default_es_ambas(self):
+        """Sin `capas` en la query, la configuración es 'ambas'."""
+        with patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+            resp = self.client.post("/predict?mode=governed", json=dict(self._PAYLOAD))
+        self.assertEqual(resp.status_code, 200)
+        data = resp.json()
+        self.assertEqual(data["request_context"]["capas"], "ambas")
+        self.assertTrue(data["input_shield"]["activa"])
+        self.assertTrue(data["output_shield"]["activa"])
+
+    def test_ruido_solo_donde_corresponde(self):
+        casos = {
+            "ambas": (True, True),
+            "solo_entrada": (True, False),
+            "solo_salida": (False, True),
+            "ninguna": (False, False),
+        }
+        for capas, (entrada, salida) in casos.items():
+            with self.subTest(capas=capas):
+                resp, input_calls, out_labels = self._run(capas)
+                self.assertEqual(resp.status_code, 200)
+                data = resp.json()
+                # El input shield se invoca si y solo si la entrada está activa.
+                self.assertEqual(bool(input_calls), entrada)
+                # El output shield perturba p y conf si y solo si la salida está activa.
+                self.assertEqual(bool(out_labels), salida)
+                self.assertEqual(data["input_shield"]["activa"], entrada)
+                self.assertEqual(data["output_shield"]["activa"], salida)
+                self.assertEqual(data["layer_experiment"]["entrada_activa"], entrada)
+                self.assertEqual(data["layer_experiment"]["salida_activa"], salida)
+
+    def test_ninguna_devuelve_valor_exacto(self):
+        """'ninguna' no añade ruido: la muestra iguala exactamente la del modelo."""
+        resp, input_calls, out_labels = self._run("ninguna")
+        self.assertEqual(resp.status_code, 200)
+        sample = resp.json()["output_shield"]["sample"]
+        self.assertEqual(input_calls, [])
+        self.assertEqual(out_labels, [])
+        self.assertAlmostEqual(sample["fraud_probability"], self._MODEL_RESPONSE["fraud_probability"])
+        self.assertAlmostEqual(sample["confidence_score"], self._MODEL_RESPONSE["confidence_score"])
+
+    def test_laboratorio_rechaza_configuraciones_que_exponen_features(self):
+        """Fuera de laboratorio, solo_salida y ninguna → 403; ambas y solo_entrada → 200."""
+        with patch.object(config, "EVALUATION_MODE", False):
+            with patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+                for capas in ("solo_salida", "ninguna"):
+                    with self.subTest(capas=capas, lab=False):
+                        r = self.client.post(f"/predict?mode=governed&capas={capas}", json=dict(self._PAYLOAD))
+                        self.assertEqual(r.status_code, 403)
+                for capas in ("ambas", "solo_entrada"):
+                    with self.subTest(capas=capas, lab=False):
+                        r = self.client.post(f"/predict?mode=governed&capas={capas}", json=dict(self._PAYLOAD))
+                        self.assertEqual(r.status_code, 200)
+
+    def test_capas_invalida_400(self):
+        with patch("app.model_client.predict", return_value=dict(self._MODEL_RESPONSE)):
+            r = self.client.post("/predict?mode=governed&capas=mitad", json=dict(self._PAYLOAD))
+        self.assertEqual(r.status_code, 400)
+
+    def test_raw_y_governed_sin_cambios_con_default(self):
+        """Con capas por defecto, raw no lleva ruido de salida y governed sí (sin cambios)."""
+        _, _, out_raw = self._run("ambas", mode="raw")
+        self.assertEqual(out_raw, [])  # raw nunca perturba la salida
+        _, _, out_gov = self._run("ambas", mode="governed")
+        self.assertEqual(len(out_gov), 2)  # governed perturba p y conf
+
+
 def run_tests():
     """Ejecutar todos los tests"""
     loader = unittest.TestLoader()
@@ -867,6 +983,7 @@ def run_tests():
     suite.addTests(loader.loadTestsFromTestCase(TestPrivacyMetrics))
     suite.addTests(loader.loadTestsFromTestCase(TestGovernorMonotonicity))
     suite.addTests(loader.loadTestsFromTestCase(TestPredictSchema))
+    suite.addTests(loader.loadTestsFromTestCase(TestCapasPredict))
 
     # Ejecutar
     runner = unittest.TextTestRunner(verbosity=2)

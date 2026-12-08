@@ -1,9 +1,14 @@
 """
 Batch evaluator — orchestrates all metrics over a labeled transaction set.
 
-Responsibility: wire model_client + dp_layer + governor to the metrics package
-and produce a structured evaluation report. Keeps metrics logic in metrics/,
-keeps HTTP in app.py; this module only orchestrates.
+Responsibility: wire model_client + input shield + dp_layer + governor to the
+metrics package and produce a structured evaluation report. Keeps metrics logic
+in metrics/, keeps HTTP in app.py; this module only orchestrates.
+
+La referencia de utilidad (sin ruido) es SIEMPRE la predicción del modelo sobre
+las features limpias: equivale a la configuración de capas "ninguna" y es el
+techo de utilidad. La "cadena" aplica, según `capas`, el input shield antes del
+modelo y/o el output shield después, y se compara contra esa referencia.
 
 To extend: add new metric calls inside evaluate() and include results in the
 returned dict. The metrics/ package is the only place to add new formulas.
@@ -13,8 +18,11 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from client import model_client
+from config import EPSILON_IN_BASELINE
 from governor import GovernanceDecision, governor
-from output_epsilon_selector import select_epsilon_out
+from input_privacy_layer import input_dp_layer
+import layer_config
+from output_epsilon_selector import select_epsilon_in, select_epsilon_out
 from privacy_layer import dp_layer
 from metrics import (
     classification_report,
@@ -45,6 +53,7 @@ class BatchEvaluator:
         threshold: float = 0.5,
         mechanism: Optional[str] = None,
         rol: Optional[str] = None,
+        capas: str = "ambas",
     ) -> Dict[str, Any]:
         """
         Run the pipeline over the batch and return a full metrics report.
@@ -54,24 +63,43 @@ class BatchEvaluator:
             mode: "raw" | "legacy" | "governed" — which DP policy to apply.
             threshold: fraud_probability cutoff to binarise predictions.
             mechanism: override DP mechanism ("laplace" / "gaussian" / None).
-            rol: rol público para el selector de ε_out; None → ROL_DEFAULT.
+            rol: rol público para el selector de ε; None → ROL_DEFAULT.
+            capas: configuración de capas (Parte A). Decide si la cadena aplica el
+                input shield y/o el output shield. Cuando la entrada está activa el
+                ruido de entrada SÍ se aplica (cierra el pendiente histórico).
 
         Returns:
-            Structured report with noise, classification, and privacy metrics.
+            Structured report with noise, classification, and privacy metrics,
+            plus which layers were active and with which ε.
 
         Raises:
-            ValueError: si el rol no está en la tabla ROL_EPSILON_OUT.
+            ValueError: si el rol no está en la tabla de ε por rol.
         """
         if not labeled_transactions:
             raise ValueError("labeled_transactions must not be empty")
 
-        # PENDIENTE: integrar input shield en /evaluate (fuera de alcance aquí).
+        capas_cfg = layer_config.normalizar(capas)
+        entrada_on = layer_config.entrada_activa(capas_cfg)
+        salida_on = layer_config.salida_activa(capas_cfg) and mode in ("legacy", "governed")
+
+        # ε del input shield cuando la entrada está activa: en governed lo fija el rol;
+        # en raw/legacy la línea base. (Rol inválido → ValueError → 422 en /evaluate.)
+        if entrada_on:
+            epsilon_in = select_epsilon_in(rol=rol) if mode == "governed" else EPSILON_IN_BASELINE
+        else:
+            epsilon_in = None
+
+        # ε del output shield (solo para el reporte; _apply_dp lo recalcula igual).
+        if salida_on:
+            epsilon_out = select_epsilon_out(rol=rol) if mode == "governed" else governor._EPSILON
+        else:
+            epsilon_out = None
 
         y_true: List[int] = []
         y_pred_original: List[int] = []
         y_pred_dp: List[int] = []
-        noise_pairs_prob: List[tuple] = []   # (original_prob, noisy_prob)
-        risk_noise_pairs: List[tuple] = []   # (original_prob, |noise|)
+        noise_pairs_prob: List[tuple] = []   # (clean_prob, chain_prob)
+        risk_noise_pairs: List[tuple] = []   # (clean_prob, |clean - chain|)
 
         errors: List[str] = []
 
@@ -84,22 +112,28 @@ class BatchEvaluator:
             features = {k: v for k, v in item.items() if k != _LABEL_KEY}
 
             try:
-                original = model_client.predict(features)
+                # Referencia sin ruido (= capas "ninguna", techo de utilidad).
+                clean = model_client.predict(features)
+                # Cadena: input shield → modelo → output shield, según `capas`.
+                if entrada_on:
+                    model_features = input_dp_layer.apply(features, epsilon_in)
+                    chain = model_client.predict(model_features)
+                else:
+                    chain = dict(clean)
+                if salida_on:
+                    chain = self._apply_output_dp(chain.copy(), mode, mechanism, rol)
             except Exception as exc:
                 errors.append(f"Item {idx}: model error — {exc}")
                 continue
 
-            orig_prob = float(original["fraud_probability"])
-
-            # Apply DP using the requested mode
-            dp_result = self._apply_dp(original.copy(), mode, mechanism, rol)
-            noisy_prob = float(dp_result["fraud_probability"])
+            clean_prob = float(clean["fraud_probability"])
+            chain_prob = float(chain["fraud_probability"])
 
             y_true.append(true_label)
-            y_pred_original.append(1 if orig_prob >= threshold else 0)
-            y_pred_dp.append(1 if noisy_prob >= threshold else 0)
-            noise_pairs_prob.append((orig_prob, noisy_prob))
-            risk_noise_pairs.append((orig_prob, abs(orig_prob - noisy_prob)))
+            y_pred_original.append(1 if clean_prob >= threshold else 0)
+            y_pred_dp.append(1 if chain_prob >= threshold else 0)
+            noise_pairs_prob.append((clean_prob, chain_prob))
+            risk_noise_pairs.append((clean_prob, abs(clean_prob - chain_prob)))
 
         if not y_true:
             raise RuntimeError(
@@ -123,6 +157,12 @@ class BatchEvaluator:
             "errors": errors,
             "mode": mode,
             "threshold": threshold,
+            "capas": capas_cfg.value,
+            "entrada_activa": entrada_on,
+            "salida_activa": salida_on,
+            "epsilon_in": epsilon_in,
+            "epsilon_out": epsilon_out,
+            "rol": rol if mode == "governed" else None,
             "noise_metrics": {
                 "fraud_probability": noise_summary(noise_pairs_prob),
             },
@@ -140,23 +180,19 @@ class BatchEvaluator:
         }
 
     # ------------------------------------------------------------------
-    def _apply_dp(
+    def _apply_output_dp(
         self,
         prediction: Dict[str, Any],
         mode: str,
         mechanism: Optional[str],
         rol: Optional[str] = None,
     ) -> Dict[str, Any]:
-        """Apply the DP policy matching `mode` to a single prediction dict."""
-        if mode == "raw":
-            return prediction
-
+        """Apply the output shield (legacy/governed) to a single prediction dict."""
         if mode == "legacy":
             decision = governor.decide(mechanism=mechanism)
             return dp_layer.apply_dp_to_response(prediction, decision=decision)
 
-        # default: governed — selector depende solo del rol (público).
-        # ValueError (rol inválido) se propaga hasta /evaluate → 422.
+        # governed — selector depende solo del rol (público).
         epsilon_out_selected = select_epsilon_out(rol=rol)
         decision = GovernanceDecision(
             mechanism=mechanism or governor._MECHANISM,
