@@ -5,6 +5,7 @@ Fácil de ajustar sin afectar componentes individuales
 
 import os
 import warnings
+from pathlib import Path
 
 # ===== CONFIGURACIÓN DEL MODELO-PYTHON =====
 # Leer de variable de entorno, con fallback a localhost
@@ -93,6 +94,30 @@ N_SALIDAS = 2
 # Es el valor que usaba el governor fijo (PrivacyGovernor._EPSILON).
 EPSILON_IN_BASELINE = 1.0
 
+# ===== CONJUNTO DE IMPORTANCIA (cálculo offline de β_j) =====
+# Conjunto etiquetado congelado: filas de X_test del split reproducido de
+# modelo-python/train_model.py (nunca usadas en model.fit). Lo genera
+# validacion/generar_conjunto_importancia.py. Solo lo leen las herramientas offline;
+# el wrapper NO lo lee al atender una petición.
+REPO_ROOT = Path(__file__).resolve().parents[1]
+CONJUNTO_IMPORTANCIA_FRAUDE = REPO_ROOT / "modelo-python" / "dataset" / "conjunto_importancia_fraude.csv"
+
+# ===== IMPORTANCIA POR PERMUTACIÓN (reparto β_j — cálculo futuro, offline) =====
+# Métrica con la que se mide la caída al permutar cada feature. Claves = modelo.
+# Nombres de scorer de scikit-learn, se pasan tal cual a permutation_importance(scoring=...).
+# Modelo de crédito: pendiente (no se usa hoy); añadir su clave cuando se incorpore.
+IMPORTANCIA_METRICA = {
+    "fraude": "roc_auc",            # AUC-ROC
+}
+# Alternativa fija por modelo, decidida una vez offline (nunca por consulta).
+IMPORTANCIA_METRICA_FALLBACK = {
+    "fraude": "average_precision",  # AUC-PR, si la principal no discrimina
+}
+IMPORTANCIA_METRICAS_PERMITIDAS = ("roc_auc", "average_precision")
+IMPORTANCIA_UMBRAL_DISCRIMINA = 0.55   # PROVISIONAL: por debajo ≈ azar → usar fallback
+IMPORTANCIA_N_REPETICIONES = 30        # PROVISIONAL: repeticiones de permutación
+IMPORTANCIA_SEED = 42
+
 
 def validate_role_epsilons() -> None:
     """Valida las tablas de ε por rol. Se ejecuta al importar este módulo.
@@ -126,5 +151,51 @@ def validate_role_epsilons() -> None:
             )
 
 
+def validate_importancia_config() -> None:
+    """Valida la config de importancia por permutación. Se ejecuta al importar este módulo.
+
+    - IMPORTANCIA_METRICA debe tener el modelo "fraude"; cada métrica (principal y
+      fallback) debe estar en IMPORTANCIA_METRICAS_PERMITIDAS, y cada modelo debe tener
+      fallback. Lanza ValueError.
+    - IMPORTANCIA_UMBRAL_DISCRIMINA en [0, 1] y IMPORTANCIA_N_REPETICIONES entero
+      positivo. Lanza ValueError.
+    - Avisa (UserWarning) si IMPORTANCIA_UMBRAL_DISCRIMINA <= 0.5: un umbral de
+      "discrimina" por debajo del azar es sospechoso.
+    """
+    if "fraude" not in IMPORTANCIA_METRICA:
+        raise ValueError("IMPORTANCIA_METRICA debe definir la clave 'fraude'")
+    for modelo, metrica in IMPORTANCIA_METRICA.items():
+        if metrica not in IMPORTANCIA_METRICAS_PERMITIDAS:
+            raise ValueError(
+                f"IMPORTANCIA_METRICA[{modelo!r}]={metrica!r} no está permitida: "
+                f"{IMPORTANCIA_METRICAS_PERMITIDAS}"
+            )
+        if modelo not in IMPORTANCIA_METRICA_FALLBACK:
+            raise ValueError(f"IMPORTANCIA_METRICA_FALLBACK no define fallback para {modelo!r}")
+        fallback = IMPORTANCIA_METRICA_FALLBACK[modelo]
+        if fallback not in IMPORTANCIA_METRICAS_PERMITIDAS:
+            raise ValueError(
+                f"IMPORTANCIA_METRICA_FALLBACK[{modelo!r}]={fallback!r} no está permitida: "
+                f"{IMPORTANCIA_METRICAS_PERMITIDAS}"
+            )
+    if not 0 <= IMPORTANCIA_UMBRAL_DISCRIMINA <= 1:
+        raise ValueError(
+            f"IMPORTANCIA_UMBRAL_DISCRIMINA={IMPORTANCIA_UMBRAL_DISCRIMINA} debe estar en [0, 1]"
+        )
+    if not isinstance(IMPORTANCIA_N_REPETICIONES, int) or isinstance(IMPORTANCIA_N_REPETICIONES, bool) \
+            or IMPORTANCIA_N_REPETICIONES <= 0:
+        raise ValueError(
+            f"IMPORTANCIA_N_REPETICIONES={IMPORTANCIA_N_REPETICIONES!r} debe ser un entero positivo"
+        )
+    if IMPORTANCIA_UMBRAL_DISCRIMINA <= 0.5:
+        warnings.warn(
+            f"IMPORTANCIA_UMBRAL_DISCRIMINA={IMPORTANCIA_UMBRAL_DISCRIMINA} <= 0.5: un umbral "
+            "de 'discrimina' por debajo del azar es sospechoso.",
+            UserWarning,
+            stacklevel=2,
+        )
+
+
 validate_role_epsilons()
+validate_importancia_config()
 
