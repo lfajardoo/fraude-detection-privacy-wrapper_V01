@@ -1,0 +1,5 @@
+rol,capas,privacidad_tipo,eps_teorico,garantia_registro,garantia_una_feature,eps_lb,veredicto,mae_prob,f1,informedness,mcc,retencion_f1
+supervisor,ambas,nivel2_analitica,4.0,4.0,0.5333333333333333,,—,0.4909651931485736,0.5651376146788991,0.052000000000000046,0.05286343915854594,0.6111371879667166
+supervisor,solo_entrada,analitica,8.0,8.0,,,no auditada,0.42824915918386264,0.6350877192982456,0.16799999999999993,0.175,0.686780905752754
+supervisor,solo_salida,analitica,4.0,4.0,,,no auditada,0.21333084955830783,0.7574468085106383,0.544,0.5479596155372586,0.8190994557149927
+supervisor,ninguna,control_potencia,,,,,control (sin garantía),0.0,0.9247311827956989,0.8599999999999999,0.868553950490285,1.0

@@ -164,6 +164,37 @@ def test_evaluator_beta_j_aplica_epsilon_por_feature(monkeypatch):
     assert any(abs(usado[f] - eps_in / n) > 1e-9 for f in FEATURE_BOUNDS)
 
 
+def test_evaluator_epsilon_in_de_corrida(monkeypatch):
+    """epsilon_in fija ε_in solo para la corrida (sin tocar ROL_EPSILON_IN); se ignora
+    con la entrada apagada y se rechaza si no es > 0."""
+    import evaluator as ev
+
+    usados = []
+    real_apply = ev.input_dp_layer.apply
+
+    def spy_apply(features, epsilon_in, delta=1e-6, pesos=None):
+        usados.append(epsilon_in)
+        return real_apply(features, epsilon_in, delta, pesos=pesos)
+
+    monkeypatch.setattr(ev.model_client, "predict", lambda feats: dict(_MODELO))
+    monkeypatch.setattr(ev.input_dp_layer, "apply", spy_apply)
+    tabla_antes = dict(config.ROL_EPSILON_IN)
+
+    rep = ev.batch_evaluator.evaluate([dict(_TX)], mode="governed", rol="supervisor",
+                                      capas="solo_entrada", epsilon_in=16.0)
+    assert rep["epsilon_in"] == 16.0 and usados == [16.0]
+    assert config.ROL_EPSILON_IN == tabla_antes
+
+    rep = ev.batch_evaluator.evaluate([dict(_TX)], mode="governed", rol="supervisor",
+                                      capas="solo_salida", epsilon_in=16.0)
+    assert rep["epsilon_in"] is None and usados == [16.0]
+
+    for malo in (0.0, -1.0, float("inf")):
+        with pytest.raises(ValueError):
+            ev.batch_evaluator.evaluate([dict(_TX)], mode="governed", rol="supervisor",
+                                        capas="ambas", epsilon_in=malo)
+
+
 # ---------------------------------------------------------------------------
 # Parte B: la auditoría de Nivel 3 se niega a auditar el Gaussiano
 # ---------------------------------------------------------------------------

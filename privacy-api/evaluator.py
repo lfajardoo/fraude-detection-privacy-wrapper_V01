@@ -15,6 +15,7 @@ returned dict. The metrics/ package is the only place to add new formulas.
 """
 
 import logging
+import math
 from typing import Any, Dict, List, Optional
 
 from client import model_client
@@ -62,6 +63,8 @@ class BatchEvaluator:
         mechanism: Optional[str] = None,
         rol: Optional[str] = None,
         capas: str = "ambas",
+        *,
+        epsilon_in: Optional[float] = None,
     ) -> Dict[str, Any]:
         """
         Run the pipeline over the batch and return a full metrics report.
@@ -75,6 +78,10 @@ class BatchEvaluator:
             capas: configuración de capas (Parte A). Decide si la cadena aplica el
                 input shield y/o el output shield. Cuando la entrada está activa el
                 ruido de entrada SÍ se aplica (cierra el pendiente histórico).
+            epsilon_in: LAB ONLY. Fija ε_in (total del input shield) solo para esta
+                corrida, sin tocar ROL_EPSILON_IN (p. ej. barridos de ε_in). None →
+                el de siempre (rol en governed, línea base en raw/legacy). Se ignora
+                si la entrada está apagada. Debe ser > 0 y finito.
 
         Returns:
             Structured report with noise, classification, and privacy metrics,
@@ -92,10 +99,12 @@ class BatchEvaluator:
 
         # ε del input shield cuando la entrada está activa: en governed lo fija el rol;
         # en raw/legacy la línea base. (Rol inválido → ValueError → 422 en /evaluate.)
-        if entrada_on:
-            epsilon_in = select_epsilon_in(rol=rol) if mode == "governed" else EPSILON_IN_BASELINE
-        else:
+        if epsilon_in is not None and not (math.isfinite(epsilon_in) and epsilon_in > 0):
+            raise ValueError(f"epsilon_in debe ser > 0 y finito; recibido {epsilon_in!r}")
+        if not entrada_on:
             epsilon_in = None
+        elif epsilon_in is None:
+            epsilon_in = select_epsilon_in(rol=rol) if mode == "governed" else EPSILON_IN_BASELINE
 
         # ε del output shield (solo para el reporte; _apply_dp lo recalcula igual).
         if salida_on:

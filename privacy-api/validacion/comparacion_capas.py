@@ -56,10 +56,15 @@ MODEL_FEATURES = ["Time"] + [f"V{i}" for i in range(1, 15)] + ["Amount"]
 # Roles ε (desde config, nunca escritos a mano)
 # --------------------------------------------------------------------------
 
-def roles_eps() -> Dict[str, Dict[str, float]]:
-    """{rol: {"eps_in": ROL_EPSILON_IN[rol], "eps_out": ROL_EPSILON_OUT[rol]}}."""
+def roles_eps(epsilon_in: Optional[float] = None) -> Dict[str, Dict[str, float]]:
+    """{rol: {"eps_in": ROL_EPSILON_IN[rol], "eps_out": ROL_EPSILON_OUT[rol]}}.
+
+    `epsilon_in` (--epsilon-in) sustituye ε_in de todos los roles SOLO en esta corrida;
+    la configuración por rol no se toca.
+    """
     return {
-        rol: {"eps_in": config.ROL_EPSILON_IN[rol], "eps_out": config.ROL_EPSILON_OUT[rol]}
+        rol: {"eps_in": config.ROL_EPSILON_IN[rol] if epsilon_in is None else epsilon_in,
+              "eps_out": config.ROL_EPSILON_OUT[rol]}
         for rol in config.ROL_EPSILON_OUT
     }
 
@@ -96,10 +101,12 @@ def ejecutar_utilidad(
     mecanismo: str,
     threshold: float = 0.5,
     progreso=None,
+    epsilon_in: Optional[float] = None,
 ) -> Dict[str, Dict[str, dict]]:
     """Corre batch_evaluator por (rol, capas) sobre la cadena completa.
 
     Devuelve {rol: {capas: reporte}}. Requiere el modelo corriendo.
+    `epsilon_in`: None → ε_in del rol; un valor → ese ε_in para todos los roles.
     """
     from evaluator import batch_evaluator  # import perezoso: solo la utilidad usa el modelo
 
@@ -115,6 +122,7 @@ def ejecutar_utilidad(
                 mechanism=mecanismo,
                 rol=rol,
                 capas=capas,
+                epsilon_in=epsilon_in,
             )
             salida[rol][capas] = reporte
             nm = reporte["noise_metrics"]["fraud_probability"]
@@ -138,13 +146,18 @@ def _indice_privacidad(filas_auditoria: List[dict]) -> Dict[tuple, dict]:
 
 
 def construir_tabla(
-    priv: Dict,
+    priv: Optional[Dict],
     util: Optional[Dict[str, Dict[str, dict]]],
     roles: Sequence[str],
+    epsilon_in: Optional[float] = None,
 ) -> List[dict]:
-    """Una fila por (rol, capas) con el eje de privacidad y el de utilidad."""
-    idx = _indice_privacidad(priv["filas"])
-    re = roles_eps()
+    """Una fila por (rol, capas) con el eje de privacidad y el de utilidad.
+
+    Sin auditoría (`priv` None, --sin-privacidad) el eje de privacidad es solo la
+    garantía analítica por consulta (vecindad registro) de cada configuración.
+    """
+    idx = _indice_privacidad(priv["filas"]) if priv is not None else {}
+    re = roles_eps(epsilon_in)
     n_sal = config.N_SALIDAS
     filas: List[dict] = []
     for rol in roles:
@@ -168,6 +181,15 @@ def construir_tabla(
                 fila["eps_teorico"] = None
                 fila["eps_lb"] = None
                 fila["veredicto"] = "control (sin garantía)"
+            elif priv is None:
+                # Sin auditoría: garantía analítica de la capa sola (no hay min: la
+                # otra capa está apagada). Entrada → ε_in; salida → N_SALIDAS·ε_out.
+                fila["privacidad_tipo"] = "analitica"
+                garantia = eps_in if capas == "solo_entrada" else n_sal * eps_out
+                fila["eps_teorico"] = garantia
+                fila["garantia_registro"] = garantia
+                fila["eps_lb"] = None
+                fila["veredicto"] = "no auditada"
             else:
                 fila["privacidad_tipo"] = "eps_lb_nivel3"
                 f_aud = idx.get((rol, capas))
@@ -241,7 +263,7 @@ def imprimir_tabla(filas: List[dict], con_utilidad: bool) -> str:
         cab += ["mae_p", "f1", "informedness", "ret_f1"]
     rows = [cab]
     for f in filas:
-        if f["capas"] == "ambas":
+        if f.get("garantia_registro") is not None:
             valor = _fmt(f.get("garantia_registro"))
         else:
             valor = _fmt(f.get("eps_lb"))
@@ -274,7 +296,23 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     p.add_argument("--n-fraude", type=int, default=250)
     p.add_argument("--n-legit", type=int, default=250)
     p.add_argument("--sin-utilidad", action="store_true", help="omite el eje de utilidad (no usa el modelo)")
+    p.add_argument("--sin-privacidad", action="store_true",
+                   help="omite la auditoría Nivel 3; la privacidad se reporta solo con la garantía analítica")
+    p.add_argument("--epsilon-in", type=float, default=None,
+                   help="LAB: ε_in (total del input shield) solo para esta corrida, para todos los "
+                        "roles; no modifica ROL_EPSILON_IN. Requiere --sin-privacidad.")
+    p.add_argument("--roles", nargs="+", default=None, choices=sorted(config.ROL_EPSILON_OUT),
+                   help="roles a correr (por defecto: todos)")
     args = p.parse_args(argv)
+
+    if args.sin_privacidad and args.sin_utilidad:
+        p.error("--sin-privacidad y --sin-utilidad juntos no dejan nada que medir")
+    if args.epsilon_in is not None:
+        if not (math.isfinite(args.epsilon_in) and args.epsilon_in > 0):
+            p.error("--epsilon-in debe ser > 0 y finito")
+        # La auditoría compara contra ε_in de la tabla por rol: con otro ε_in sería engañosa.
+        if not args.sin_privacidad:
+            p.error("--epsilon-in solo se admite con --sin-privacidad")
 
     if args.feature is not None and args.feature not in FEATURE_BOUNDS:
         p.error(f"--feature debe estar en {sorted(FEATURE_BOUNDS)}")
@@ -290,24 +328,29 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         out = REPO_ROOT / out
     out.mkdir(parents=True, exist_ok=True)
 
-    re = roles_eps()
-    roles = list(re)
+    re = roles_eps(args.epsilon_in)
+    roles = args.roles or list(re)
+    re_sel = {r: re[r] for r in roles}
     inicio = time.perf_counter()
 
     # --- Eje privacidad (Nivel 3 por capa y rol) ---
-    print("== Privacidad: auditoría por capa y rol (Nivel 3) ==")
-    t_priv = time.perf_counter()
-    priv = distinguibilidad.auditar_capas_por_rol(
-        re, args.T_entrada, args.T_salida, args.alpha, args.seed,
-        feature=args.feature, mecanismo=args.mecanismo,
-        umbral_potencia=args.umbral_potencia, progreso=print,
-    )
-    dur_entrada = sum(f["tiempo_s"] for f in priv["filas"] if f["capa"] == "entrada")
-    priv["duracion_auditoria_entrada_s"] = round(dur_entrada, 1)
-    _escribir_json(out / "privacidad_por_capa.json", priv)
-    _escribir_csv(out / "privacidad_por_capa.csv", priv["filas"])
-    print(f"(privacidad en {time.perf_counter() - t_priv:.1f} s; "
-          f"auditoría de entrada ≈ {dur_entrada:.1f} s)")
+    priv = None
+    if not args.sin_privacidad:
+        print("== Privacidad: auditoría por capa y rol (Nivel 3) ==")
+        t_priv = time.perf_counter()
+        priv = distinguibilidad.auditar_capas_por_rol(
+            re_sel, args.T_entrada, args.T_salida, args.alpha, args.seed,
+            feature=args.feature, mecanismo=args.mecanismo,
+            umbral_potencia=args.umbral_potencia, progreso=print,
+        )
+        dur_entrada = sum(f["tiempo_s"] for f in priv["filas"] if f["capa"] == "entrada")
+        priv["duracion_auditoria_entrada_s"] = round(dur_entrada, 1)
+        _escribir_json(out / "privacidad_por_capa.json", priv)
+        _escribir_csv(out / "privacidad_por_capa.csv", priv["filas"])
+        print(f"(privacidad en {time.perf_counter() - t_priv:.1f} s; "
+              f"auditoría de entrada ≈ {dur_entrada:.1f} s)")
+    else:
+        print("== Privacidad: auditoría omitida (--sin-privacidad); solo garantía analítica ==")
 
     # --- Eje utilidad (cadena completa por rol y capas) ---
     util = None
@@ -315,7 +358,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         print("\n== Utilidad: cadena completa por rol y configuración ==")
         try:
             etiquetadas = cargar_etiquetadas(Path(args.dataset), args.n_fraude, args.n_legit, args.seed)
-            util = ejecutar_utilidad(etiquetadas, roles, args.mecanismo, progreso=print)
+            util = ejecutar_utilidad(etiquetadas, roles, args.mecanismo, progreso=print,
+                                     epsilon_in=args.epsilon_in)
             _escribir_json(out / "utilidad_por_capa.json", util)
         except (ConnectionError, FileNotFoundError) as exc:
             print(f"[AVISO] utilidad omitida: {exc}")
@@ -325,18 +369,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             util = None
 
     # --- Tabla final cruzada ---
-    tabla = construir_tabla(priv, util, roles)
+    tabla = construir_tabla(priv, util, roles, epsilon_in=args.epsilon_in)
     _escribir_csv(out / "tabla_comparacion.csv", tabla)
     _escribir_json(out / "tabla_comparacion.json", {
-        "roles_eps": re, "n_salidas": config.N_SALIDAS, "feature": priv["feature"],
-        "T_entrada": args.T_entrada, "T_salida": args.T_salida,
-        "duracion_auditoria_entrada_s": priv["duracion_auditoria_entrada_s"],
+        "roles_eps": re_sel, "n_salidas": config.N_SALIDAS,
+        "reparto": config.REPARTO_EPSILON_IN, "epsilon_in_corrida": args.epsilon_in,
+        "feature": priv["feature"] if priv else None,
+        "T_entrada": args.T_entrada if priv else None,
+        "T_salida": args.T_salida if priv else None,
+        "duracion_auditoria_entrada_s": priv["duracion_auditoria_entrada_s"] if priv else None,
+        "n_fraude": args.n_fraude, "n_legit": args.n_legit, "seed": args.seed,
         "filas": tabla,
     })
     print("\n== Tabla comparativa (privacidad × utilidad) ==")
     print(imprimir_tabla(tabla, con_utilidad=util is not None))
 
-    fallos = [f for f in priv["filas"] if f.get("control_ok") is False]
+    fallos = [f for f in priv["filas"] if f.get("control_ok") is False] if priv else []
     for f in fallos:
         print(f"[HALLAZGO] control {f['tipo']} ({f['capa']}): {f.get('control_detalle')}")
 

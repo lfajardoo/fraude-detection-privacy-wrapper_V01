@@ -1,0 +1,76 @@
+{
+  "roles_eps": {
+    "supervisor": {
+      "eps_in": 16.0,
+      "eps_out": 2.0
+    }
+  },
+  "n_salidas": 2,
+  "reparto": "beta_j",
+  "epsilon_in_corrida": 16.0,
+  "feature": null,
+  "T_entrada": null,
+  "T_salida": null,
+  "duracion_auditoria_entrada_s": null,
+  "n_fraude": 250,
+  "n_legit": 250,
+  "seed": 1,
+  "filas": [
+    {
+      "rol": "supervisor",
+      "capas": "ambas",
+      "privacidad_tipo": "nivel2_analitica",
+      "eps_teorico": 4.0,
+      "garantia_registro": 4.0,
+      "garantia_una_feature": 1.0666666666666667,
+      "eps_lb": null,
+      "veredicto": "—",
+      "mae_prob": 0.4420609383200641,
+      "f1": 0.6187845303867403,
+      "informedness": 0.17200000000000015,
+      "mcc": 0.17460210396519646,
+      "retencion_f1": 0.6691507130926378
+    },
+    {
+      "rol": "supervisor",
+      "capas": "solo_entrada",
+      "privacidad_tipo": "analitica",
+      "eps_teorico": 16.0,
+      "garantia_registro": 16.0,
+      "eps_lb": null,
+      "veredicto": "no auditada",
+      "mae_prob": 0.3798557382226333,
+      "f1": 0.6735751295336787,
+      "informedness": 0.244,
+      "mcc": 0.2571780096091633,
+      "retencion_f1": 0.728401012170141
+    },
+    {
+      "rol": "supervisor",
+      "capas": "solo_salida",
+      "privacidad_tipo": "analitica",
+      "eps_teorico": 4.0,
+      "garantia_registro": 4.0,
+      "eps_lb": null,
+      "veredicto": "no auditada",
+      "mae_prob": 0.23575003193506322,
+      "f1": 0.7542372881355932,
+      "informedness": 0.536,
+      "mcc": 0.5393937540247141,
+      "retencion_f1": 0.8156286953094206
+    },
+    {
+      "rol": "supervisor",
+      "capas": "ninguna",
+      "privacidad_tipo": "control_potencia",
+      "eps_teorico": null,
+      "eps_lb": null,
+      "veredicto": "control (sin garantía)",
+      "mae_prob": 0.0,
+      "f1": 0.9247311827956989,
+      "informedness": 0.8599999999999999,
+      "mcc": 0.868553950490285,
+      "retencion_f1": 1.0
+    }
+  ]
+}
