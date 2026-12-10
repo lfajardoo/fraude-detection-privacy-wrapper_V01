@@ -18,12 +18,13 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from client import model_client
-from config import EPSILON_IN_BASELINE
+from config import EPSILON_IN_BASELINE, REPARTO_EPSILON_IN
 from governor import GovernanceDecision, governor
 from input_privacy_layer import input_dp_layer
 import layer_config
 from output_epsilon_selector import select_epsilon_in, select_epsilon_out
 from privacy_layer import dp_layer
+from reparto_epsilon import cargar_pesos_beta_j
 from metrics import (
     classification_report,
     noise_summary,
@@ -33,6 +34,13 @@ from metrics import (
 logger = logging.getLogger(__name__)
 
 _LABEL_KEY = "label"
+
+# β_j cargados UNA vez al importar, igual que en app.py: solo si el reparto es
+# "beta_j". Con "uniforme" queda None y el input shield reparte ε_in/n. Si el
+# archivo falta o es incoherente, la importación falla (fail-fast), como en app.py.
+# Esto hace que el eje de utilidad del evaluator (y de validacion/comparacion_capas)
+# honre el reparto igual que la vía HTTP: antes solo se aplicaba uniforme.
+_PESOS_BETA_J = cargar_pesos_beta_j() if REPARTO_EPSILON_IN == "beta_j" else None
 
 
 class BatchEvaluator:
@@ -116,7 +124,10 @@ class BatchEvaluator:
                 clean = model_client.predict(features)
                 # Cadena: input shield → modelo → output shield, según `capas`.
                 if entrada_on:
-                    model_features = input_dp_layer.apply(features, epsilon_in)
+                    # pesos = β_j cuando REPARTO_EPSILON_IN == "beta_j"; None = uniforme.
+                    model_features = input_dp_layer.apply(
+                        features, epsilon_in, pesos=_PESOS_BETA_J
+                    )
                     chain = model_client.predict(model_features)
                 else:
                     chain = dict(clean)
@@ -161,6 +172,7 @@ class BatchEvaluator:
             "entrada_activa": entrada_on,
             "salida_activa": salida_on,
             "epsilon_in": epsilon_in,
+            "reparto": REPARTO_EPSILON_IN if entrada_on else None,
             "epsilon_out": epsilon_out,
             "rol": rol if mode == "governed" else None,
             "noise_metrics": {

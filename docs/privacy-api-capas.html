@@ -57,13 +57,13 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 </style>
 
 <section class="band top"><div class="wrap">
-<h1>Privacy API: el governed ya elige el ruido de salida por el rol, no por el dato</h1>
-<p class="lede">El servicio en :8001 perturba las features antes del modelo (input shield, siempre con ε_in fijo) y la probabilidad después (output shield). Para la salida, <code>mode=raw</code> no añade ruido, <code>legacy</code> usa el governor fijo de <code>governor.py</code> y <code>governed</code> llama a <code>select_epsilon_out(rol)</code> en <code>output_epsilon_selector.py</code>. Las políticas P1–P4 se eliminaron el 2026-12-06; el ε_out depende solo de información pública.</p>
+<h1>Privacy API: en governed el rol fija el ruido de entrada y de salida, no el dato</h1>
+<p class="lede">El servicio en :8001 perturba las features antes del modelo (input shield) y la probabilidad después (output shield); cada escudo se enciende o apaga con <code>?capas</code>. En <code>governed</code> tanto el ε_in de entrada como el ε_out de salida los fija el <b>rol</b> público de la petición (<code>select_epsilon_in</code> / <code>select_epsilon_out</code>), nunca el dato. El presupuesto ε_in se reparte entre las 15 features de forma <b>uniforme</b> (por defecto) o por importancia <code>β_j</code> congelada offline. Las políticas P1–P4 se eliminaron el 2026-12-06; el ε depende solo de información pública.</p>
 <div class="figs">
-<div><b>2</b><span>contenedores (compose, red Test1)</span></div>
+<div><b>4</b><span>capas: ambas, solo_entrada, solo_salida, ninguna</span></div>
 <div><b>3</b><span>modos: raw, legacy, governed</span></div>
-<div><b>2</b><span>decididores de ε: governor fijo + selector por rol</span></div>
-<div><b>ε = 1/15</b><span>por feature en el input shield</span></div>
+<div><b>2</b><span>selectores por rol: ε_in y ε_out</span></div>
+<div><b>β_j</b><span>reparto de ε_in por feature (o uniforme ε_in/15)</span></div>
 <div><b>1</b><span>muestra de ruido por request</span></div>
 </div>
 </div></section>
@@ -71,7 +71,7 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 <section class="band"><div class="wrap">
 <h2>Recorrido de un POST /predict</h2>
 <div class="scroll"><figure>
-<svg class="d" viewBox="0 0 1180 600" role="img" aria-label="Flujo de /predict: el governor fijo da ε_in al input shield, el modelo predice una vez, y según el modo la salida no lleva ruido (raw), lleva ε fijo (legacy) o ε elegido por el rol público (governed), aplicado una vez por el output shield con el mismo ε para p y conf.">
+<svg class="d" viewBox="0 0 1180 600" role="img" aria-label="Flujo de /predict: el ε_in (fijo en raw/legacy, por rol en governed) alimenta el input shield, el modelo predice una vez, y según el modo la salida no lleva ruido (raw), lleva ε fijo (legacy) o ε elegido por el rol público (governed), aplicado una vez por el output shield con el mismo ε para p y conf.">
 <defs>
 <marker id="a" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="currentColor"/></marker>
 </defs>
@@ -97,16 +97,16 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 
 <!-- row 1 -->
 <rect x="190" y="104" width="180" height="68" rx="8" fill="var(--bg)" stroke="currentColor"/>
-<text x="280" y="128" text-anchor="middle" font-weight="600">governor.decide()</text>
-<text x="280" y="146" text-anchor="middle" fill="var(--mute)" font-size="12">ε_in = 1.0 fijo</text>
-<text x="280" y="162" text-anchor="middle" fill="var(--mute)" font-size="12">igual en los 3 modos</text>
+<text x="280" y="128" text-anchor="middle" font-weight="600">ε_in de entrada</text>
+<text x="280" y="146" text-anchor="middle" fill="var(--mute)" font-size="12">raw·legacy: 1.0 fijo</text>
+<text x="280" y="162" text-anchor="middle" fill="var(--mute)" font-size="12">governed: select_epsilon_in(rol)</text>
 <line x1="370" y1="138" x2="416" y2="138" stroke="currentColor" marker-end="url(#a)"/>
 <text x="393" y="128" text-anchor="middle" font-size="12">ε_in</text>
 
 <rect x="420" y="96" width="250" height="84" rx="8" fill="var(--bg)" stroke="var(--in)" stroke-width="2"/>
 <text x="545" y="120" text-anchor="middle" font-weight="600" fill="var(--in)">Input shield</text>
 <text x="545" y="138" text-anchor="middle" font-size="12">input_privacy_layer.py</text>
-<text x="545" y="155" text-anchor="middle" fill="var(--mute)" font-size="12">clip → +Lap(Δ·15/ε_in) → clip</text>
+<text x="545" y="155" text-anchor="middle" fill="var(--mute)" font-size="12">clip → +Lap(Δ/ε_j) → clip · ε_j = ε_in/15 o β_j·ε_in</text>
 <text x="545" y="171" text-anchor="middle" fill="var(--mute)" font-size="12">Δ=10 (V), 25 000 (Amount); Time no</text>
 <line x1="670" y1="138" x2="716" y2="138" stroke="currentColor" marker-end="url(#a)"/>
 <text x="693" y="128" text-anchor="middle" font-size="12">x′</text>
@@ -161,7 +161,7 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 <text x="1035" y="424" text-anchor="middle" font-weight="600">Respuesta JSON</text>
 <text x="916" y="446" font-size="12">request_context (mode)</text>
 <text x="916" y="463" font-size="12">ground_truth (p real) ⚠ lab</text>
-<text x="916" y="480" font-size="12">input_shield (+ originales) ⚠ lab</text>
+<text x="916" y="480" font-size="12">input_shield: reparto + ε/feature ⚠ lab</text>
 <text x="916" y="497" font-size="12">output_shield.sample (1 objeto)</text>
 <text x="916" y="514" font-size="12">privacy_accounting: rol, ε_out,</text>
 <text x="916" y="530" font-size="12">n_sal=2, ε_teórico_consulta</text>
@@ -175,7 +175,7 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 
 <section class="band" style="padding-top:0"><div class="wrap">
 <h2>Los governors y los modos</h2>
-<p>El código tiene dos decididores de ε. El modo elige cuál fija el ruido de <b>salida</b>. El de <b>entrada</b> siempre lo fija el governor fijo, sea cual sea el modo, y solo cambia si se envía el override <code>epsilon_in</code>. El cambio de fondo del 2026-12-06: el ε de salida de <i>governed</i> dejó de depender del dato (P1–P4) y pasó a depender solo del <b>rol</b>, un dato público de la petición.</p>
+<p>El código decide el ε de <b>salida</b> según el modo y el de <b>entrada</b> según el modo y el rol. En <i>raw</i> y <i>legacy</i> el ε_in es la línea base fija (1.0, o el override <code>epsilon_in</code>); en <i>governed</i> lo fija <code>select_epsilon_in(rol)</code> (analista 1.0, supervisor 4.0), igual que el ε_out. El cambio de fondo del 2026-12-06: el ε de <i>governed</i> dejó de depender del dato (P1–P4) y pasó a depender solo del <b>rol</b>, un dato público de la petición, tanto en la entrada como en la salida.</p>
 
 <div class="cols" style="margin-top:18px">
 <div>
@@ -235,6 +235,8 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 </div>
 </div>
 <div class="note"><b>compare_modes=true</b> calcula legacy y governed sobre la <i>misma</i> predicción y los devuelve en <code>mode_comparison</code>. La respuesta principal sigue siendo la del modo pedido. En governed, <code>privacy_accounting</code> reporta <code>rol</code>, <code>epsilon_out</code>, <code>n_sal = 2</code> y <code>epsilon_teorico_consulta = min(ε_in, 2·ε_out)</code>.</div>
+<div class="note" style="border-left-color:var(--in)"><b>Input shield · capas y reparto del presupuesto.</b> <code>?capas</code> enciende o apaga cada escudo: <code>ambas</code> (por defecto), <code>solo_entrada</code>, <code>solo_salida</code>, <code>ninguna</code>. Las que exponen features sin perturbar (<code>solo_salida</code>, <code>ninguna</code>) solo se permiten en laboratorio; fuera devuelven <b>HTTP 403</b>. El presupuesto total ε_in se reparte entre las 15 features según <code>REPARTO_EPSILON_IN</code>: <code>uniforme</code> (ε_in/15, por defecto) o <code>beta_j</code> (ε_j = β_j·ε_in, con los β_j congelados offline en <code>validacion/beta_j_fraude.json</code>). Los β_j salen de <b>importancia por permutación</b> (AUC-ROC, 30 repeticiones, con AUC-PR de respaldo) sobre un conjunto etiquetado congelado y disjunto del <code>fit</code>; se normalizan a Σβ_j = 1 con un piso de 0.02 por feature. Hoy la de mayor β_j es <code>V4</code> (β ≈ 0.29, frente a 1/15 ≈ 0.067 en uniforme). Los β_j se cargan una vez al arrancar —en <code>app.py</code> y también en <code>evaluator.py</code>—; si se pide <code>beta_j</code> y el archivo falta, cambia el piso o la suma no da 1, el servicio no arranca. La respuesta publica <code>reparto</code> y el ε real por feature en <code>epsilon_por_feature</code> (<code>epsilon_per_feature</code> queda como escalar en uniforme y <code>null</code> en β_j). La feature auditada por defecto del nivel 3 es la de mayor β_j (el peor caso, hoy V4), no V4 fija.</div>
+<div class="note" style="border-left-color:var(--gov)"><b>Experimento de comparación de capas (Parte B).</b> <code>validacion/comparacion_capas.py</code> cruza dos ejes por <i>rol × capas</i>: <b>privacidad</b> (ε_LB del nivel 3, auditando cada escudo aislado —entrada contra ε_in/n, salida contra ε_out—, con <code>ninguna</code> como control de potencia) y <b>utilidad</b> (la cadena completa sobre transacciones etiquetadas: MAE de p, F1, <b>informedness</b>, MCC, retención). Para comparar <code>uniforme</code> frente a <code>beta_j</code> se ejecuta dos veces cambiando <code>REPARTO_EPSILON_IN</code>, cada corrida a su subdirectorio de <code>results/comparacion_capas/</code>; la columna que decide entre los dos repartos es <b>informedness</b>. Solo Laplace: el experimento se niega a auditar el Gaussiano porque no está validado.</div>
 </div></section>
 
 <section class="band" style="padding-top:0"><div class="wrap cols">
@@ -245,10 +247,14 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 <li><span class="sev ok">Resuelto</span><b>ε cruzados en governed.</b> El output shield (<code>privacy_layer.py</code>) aplica el mismo <code>epsilon_out</code> a <code>fraud_probability</code> y <code>confidence_score</code>; ya no lee <code>epsilon_in</code>. Cubierto por tests de regresión en la capa.</li>
 <li><span class="sev ok">Resuelto</span><b>Bucle de repeticiones eliminado.</b> Se quitaron <code>noise_repetitions</code>, la lista <code>samples</code> y la composición N·ε_out. Con eso P4 ya no se alcanzaba y desapareció antes de retirarse por completo.</li>
 <li><span class="sev ok">Resuelto</span><b>ε_out en legacy.</b> Antes se reportaba 0.0. Ahora se reporta el ε realmente aplicado (1.0 o el override).</li>
-<li><span class="sev md">Medio</span><b>/evaluate no aplica el input shield.</b> Sus métricas no son comparables con las de /predict (marcado <code># PENDIENTE</code> en el código).</li>
+<li><span class="sev ok">Resuelto</span><b>La entrada también depende solo del rol.</b> En governed el ε_in lo fija <code>select_epsilon_in(rol)</code> (analista 1.0, supervisor 4.0); raw y legacy mantienen la línea base 1.0. Ningún dato de la transacción interviene.</li>
+<li><span class="sev ok">Resuelto</span><b>Reparto del presupuesto por importancia (β_j).</b> <code>REPARTO_EPSILON_IN=beta_j</code> aplica ε_j = β_j·ε_in con los β_j congelados offline; <code>uniforme</code> sigue por defecto. El servicio no arranca si el archivo de β_j falta o es incoherente.</li>
+<li><span class="sev ok">Resuelto</span><b>Escudos encendibles por capa.</b> <code>?capas</code> (ambas, solo_entrada, solo_salida, ninguna) permite medir cada capa por separado; las que exponen features son solo-laboratorio (HTTP 403 fuera).</li>
+<li><span class="sev ok">Resuelto</span><b>/evaluate y la comparación honran el reparto.</b> El evaluador perturba la entrada igual que /predict: ahora carga los β_j al importar (mismo patrón que <code>app.py</code>) y los pasa al input shield, así que en <code>beta_j</code> deja de repartir uniforme. Antes el eje de utilidad —incluida la columna <code>informedness</code> de <code>comparacion_capas</code>— corría siempre uniforme y no distinguía los dos repartos; la comparación uniforme vs β_j ya es significativa. El reporte incluye <code>reparto</code>.</li>
+<li><span class="sev ok">Resuelto</span><b>Empaquetado del contenedor.</b> El <code>Dockerfile</code> del privacy-api copia los fuentes uno a uno y faltaban los módulos nuevos <code>layer_config.py</code> y <code>reparto_epsilon.py</code>: el contenedor abortaba al importar (<code>ModuleNotFoundError</code>) mientras que local sí arrancaba. Añadidos al <code>COPY</code>; queda la fragilidad de que cada módulo nuevo debe agregarse a mano (o migrar a <code>COPY . .</code> con <code>.dockerignore</code>).</li>
 <li><span class="sev md">Medio</span><b>nivel2_garantias.csv por regenerar.</b> Los CSV actuales se hicieron con <code>n_sal = 1</code> y contra P1–P3; bajo el selector por rol (<code>n_sal = 2</code>) quedan inválidos hasta regenerarse.</li>
 <li><span class="sev lo">Bajo</span><b>Rol sin autenticar · ε provisionales.</b> El <code>rol</code> es una simplificación de laboratorio sin autenticación, y los valores 0.5 / 2.0 están pendientes de calibrar.</li>
-<li><span class="sev lo">Bajo</span><b>Input shield casi uniforme.</b> Con ε_in = 1, la escala del ruido es 150 sobre un rango de 10 en las V y 375 000 en Amount. El nivel 3 lo confirma.</li>
+<li><span class="sev lo">Bajo</span><b>Input shield casi uniforme (por defecto).</b> Con ε_in = 1 y reparto uniforme la escala del ruido es 150 sobre un rango de 10 en las V y 375 000 en Amount; el nivel 3 lo confirma. El reparto por β_j (opt-in) concentra el ε en las features importantes para recuperar utilidad.</li>
 <li><span class="sev lo">Bajo</span><b>Modo laboratorio activo.</b> <code>EVALUATION_MODE=True</code> y <code>ground_truth</code> exponen los valores reales.</li>
 </ol>
 </div>
@@ -258,13 +264,17 @@ td.n{white-space:nowrap;font-variant-numeric:tabular-nums}
 <thead><tr><th>Capa</th><th>Archivo</th><th>Rol</th></tr></thead>
 <tbody>
 <tr><td data-l="Capa">Orquestación</td><td data-l="Archivo"><code>app.py</code></td><td data-l="Rol">/predict (raw, legacy, governed), alias laplace y gaussian, /evaluate, /privacy-info</td></tr>
-<tr><td data-l="Capa">Configuración</td><td data-l="Archivo"><code>config.py</code></td><td data-l="Rol">URL del modelo, ε, δ, límites, flags de laboratorio, tabla <code>ROL_EPSILON_OUT</code></td></tr>
+<tr><td data-l="Capa">Configuración</td><td data-l="Archivo"><code>config.py</code></td><td data-l="Rol">URL del modelo, ε, δ, límites, flags de laboratorio, tablas <code>ROL_EPSILON_OUT</code>/<code>ROL_EPSILON_IN</code>, <code>REPARTO_EPSILON_IN</code>, importancia y ruta de los β_j</td></tr>
 <tr><td data-l="Capa">Governor fijo</td><td data-l="Archivo"><code>governor.py</code></td><td data-l="Rol">GovernanceDecision, PrivacyGovernor, calendario monótono (extensión futura)</td></tr>
-<tr><td data-l="Capa">Selector por rol</td><td data-l="Archivo"><code>output_epsilon_selector.py</code></td><td data-l="Rol">ε_out según rol público; 422 si el rol es inválido</td></tr>
-<tr><td data-l="Capa">Input shield</td><td data-l="Archivo"><code>input_privacy_layer.py</code></td><td data-l="Rol">LDP sobre 15 features, ε_in/n por feature</td></tr>
+<tr><td data-l="Capa">Selectores por rol</td><td data-l="Archivo"><code>output_epsilon_selector.py</code></td><td data-l="Rol"><code>select_epsilon_out</code> y <code>select_epsilon_in</code> según rol público; 422 si el rol es inválido</td></tr>
+<tr><td data-l="Capa">Capas</td><td data-l="Archivo"><code>layer_config.py</code></td><td data-l="Rol">Enciende/apaga los escudos (ambas, solo_entrada, solo_salida, ninguna); 403 fuera de laboratorio</td></tr>
+<tr><td data-l="Capa">Input shield</td><td data-l="Archivo"><code>input_privacy_layer.py</code></td><td data-l="Rol">LDP sobre 15 features; ε por feature uniforme (ε_in/15) o por β_j</td></tr>
+<tr><td data-l="Capa">Reparto β_j</td><td data-l="Archivo"><code>reparto_epsilon.py</code></td><td data-l="Rol">Carga y valida los β_j congelados al arrancar; falla el arranque si son incoherentes</td></tr>
+<tr><td data-l="Capa">β_j offline</td><td data-l="Archivo"><code>validacion/calcular_beta_j.py</code>, <code>validacion/generar_conjunto_importancia.py</code></td><td data-l="Rol">Herramientas manuales: conjunto congelado disjunto del fit e importancia por permutación → <code>beta_j_fraude.json</code></td></tr>
 <tr><td data-l="Capa">Output shield</td><td data-l="Archivo"><code>privacy_layer.py</code></td><td data-l="Rol">Laplace/Gauss sobre p y conf con el mismo ε_out, Δ = 1, clip a [0,1]</td></tr>
 <tr><td data-l="Capa">Transporte</td><td data-l="Archivo"><code>client.py</code></td><td data-l="Rol">HTTP hacia modelo-python</td></tr>
-<tr><td data-l="Capa">Evaluación</td><td data-l="Archivo"><code>evaluator.py</code>, <code>metrics/</code></td><td data-l="Rol">Lotes etiquetados: MAE/RMSE, F1, MCC, Informedness, FNR, retención de utilidad</td></tr>
+<tr><td data-l="Capa">Evaluación</td><td data-l="Archivo"><code>evaluator.py</code>, <code>metrics/</code></td><td data-l="Rol">Lotes etiquetados con input shield aplicado (uniforme o β_j): MAE/RMSE, F1, MCC, Informedness, FNR, retención de utilidad</td></tr>
+<tr><td data-l="Capa">Comparación de capas</td><td data-l="Archivo"><code>validacion/comparacion_capas.py</code>, <code>validacion/distinguibilidad.py</code></td><td data-l="Rol">Parte B: cruza privacidad (ε_LB nivel 3) × utilidad (informedness…) por rol × capas; corre uniforme y β_j a subdirectorios aparte</td></tr>
 <tr><td data-l="Capa">Validación</td><td data-l="Archivo"><code>validacion/</code>, <code>tests/</code></td><td data-l="Rol">Niveles 1–3, ε_LB con Clopper-Pearson, línea base de respuesta aleatorizada</td></tr>
 </tbody></table></div>
 <p style="color:var(--mute);font-size:14px;margin-top:14px">modelo-python (:8000) aloja dos modelos, fraude y crédito (XGBoost); no se detallan aquí. El privacy-api solo consume el de fraude.</p>

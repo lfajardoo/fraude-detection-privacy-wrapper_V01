@@ -85,9 +85,9 @@ def test_evaluator_aplica_input_solo_si_entrada_activa(capas, entrada, salida, m
     llamadas_input = {"n": 0}
     real_apply = ev.input_dp_layer.apply
 
-    def spy_apply(features, epsilon_in, delta=1e-6):
+    def spy_apply(features, epsilon_in, delta=1e-6, pesos=None):
         llamadas_input["n"] += 1
-        return real_apply(features, epsilon_in, delta)
+        return real_apply(features, epsilon_in, delta, pesos=pesos)
 
     monkeypatch.setattr(ev.model_client, "predict", lambda feats: dict(_MODELO))
     monkeypatch.setattr(ev.input_dp_layer, "apply", spy_apply)
@@ -115,6 +115,53 @@ def test_evaluator_ninguna_es_sin_ruido(monkeypatch):
     monkeypatch.setattr(ev.model_client, "predict", lambda feats: dict(_MODELO))
     rep = ev.batch_evaluator.evaluate([dict(_TX)], mode="governed", rol="analista", capas="ninguna")
     assert rep["noise_metrics"]["fraud_probability"]["mae"] == 0.0
+
+
+def test_evaluator_beta_j_aplica_epsilon_por_feature(monkeypatch):
+    """Con reparto β_j el evaluator reparte ε_in(rol) por feature: ε_j = β_j·ε_in,
+    NO el uniforme ε_in/n. Verificamos que pasa los β_j al input shield y que este
+    asigna a cada feature su propio ε (suman ε_in → composición secuencial)."""
+    import evaluator as ev
+    from input_privacy_layer import FEATURE_BOUNDS
+    from reparto_epsilon import cargar_pesos_beta_j
+
+    pesos = cargar_pesos_beta_j()
+    # El evaluator fija _PESOS_BETA_J al importar según config; aquí forzamos el modo β_j.
+    monkeypatch.setattr(ev, "_PESOS_BETA_J", pesos)
+    monkeypatch.setattr(ev.model_client, "predict", lambda feats: dict(_MODELO))
+
+    capturado = {}
+    real_apply = ev.input_dp_layer.apply
+
+    def spy_apply(features, epsilon_in, delta=1e-6, pesos=None):
+        capturado["epsilon_in"] = epsilon_in
+        capturado["pesos"] = pesos
+        return real_apply(features, epsilon_in, delta, pesos=pesos)
+
+    monkeypatch.setattr(ev.input_dp_layer, "apply", spy_apply)
+
+    ev.batch_evaluator.evaluate(
+        [dict(_TX)], mode="governed", rol="supervisor", capas="solo_entrada",
+    )
+
+    eps_in = config.ROL_EPSILON_IN["supervisor"]
+    # El evaluator usó el ε_in del rol y pasó los β_j (reparto NO uniforme, pesos != None).
+    assert capturado["epsilon_in"] == eps_in
+    assert capturado["pesos"] == pesos
+
+    # Con esos β_j el input shield asigna a cada feature ε_j = β_j·ε_in (β_j suman 1).
+    _, detalle = ev.input_dp_layer.apply_with_detail(
+        dict(_TX), eps_in, pesos=capturado["pesos"],
+    )
+    usado = {d["feature"]: d["epsilon_used"] for d in detalle}
+    assert set(usado) == set(FEATURE_BOUNDS)
+    for f in FEATURE_BOUNDS:
+        assert usado[f] == pytest.approx(pesos[f] * eps_in)
+    # Composición secuencial: la suma de los ε_j es exactamente ε_in.
+    assert sum(usado.values()) == pytest.approx(eps_in)
+    # Y es distinto del reparto uniforme: al menos una feature difiere de ε_in/n.
+    n = len(FEATURE_BOUNDS)
+    assert any(abs(usado[f] - eps_in / n) > 1e-9 for f in FEATURE_BOUNDS)
 
 
 # ---------------------------------------------------------------------------

@@ -189,16 +189,17 @@ class InputPrivacyLayer:
         features: dict,
         epsilon_in: float,
         delta: float = 1e-6,
+        pesos: Optional[Dict[str, float]] = None,
     ) -> dict:
         """
         Perturba las features con ruido DP y devuelve solo el dict resultante.
 
         Wrapper de `apply_with_detail` que descarta el detalle por feature.
         Úsalo cuando no necesitas el desglose (e.g., producción con
-        EVALUATION_MODE=False). La firma y el tipo de retorno son idénticos
-        a la versión anterior, por lo que los tests existentes siguen pasando.
+        EVALUATION_MODE=False). `pesos` se reenvía tal cual: None = reparto
+        uniforme (comportamiento anterior); un dict = reparto por β_j.
         """
-        result, _ = self.apply_with_detail(features, epsilon_in, delta)
+        result, _ = self.apply_with_detail(features, epsilon_in, delta, pesos=pesos)
         return result
 
     def get_info(self) -> dict:

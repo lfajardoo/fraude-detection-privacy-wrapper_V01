@@ -16,6 +16,8 @@ COPY privacy_layer.py .
 COPY governor.py .
 COPY output_epsilon_selector.py .
 COPY input_privacy_layer.py .
+COPY layer_config.py .
+COPY reparto_epsilon.py .
 COPY evaluator.py .
 COPY metrics/ ./metrics/
 COPY app.py .
